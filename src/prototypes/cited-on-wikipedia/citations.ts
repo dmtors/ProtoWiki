@@ -26,6 +26,18 @@ export const PRIORITY_LANGS = [
   'fa', 'sv', 'uk', 'vi', 'id', 'ko', 'he', 'tr', 'cs', 'fi', 'no', 'hu',
 ]
 
+/**
+ * Wikipedias with the most human-written articles (PRIORITY_LANGS plus the
+ * next tier, leaving out bot-generated giants like Cebuano). The Publisher and
+ * Author tabs search these first — a few dozen requests instead of ~350 — and
+ * offer the long tail as an extra step.
+ */
+export const MAJOR_LANGS = [
+  ...PRIORITY_LANGS,
+  'ca', 'ro', 'da', 'sr', 'el', 'bg', 'th', 'ms', 'bn', 'hi', 'eu', 'sk', 'hr',
+  'sl', 'et', 'lt', 'simple', 'gl', 'hy', 'az', 'sh', 'eo', 'ta', 'ur',
+]
+
 /** Cap on rows shown (and enriched) per check. */
 export const MAX_RESULTS = 200
 
@@ -55,29 +67,81 @@ const sleep = (ms: number, signal: AbortSignal) =>
   })
 
 /**
+ * Requests made under these signals belong to a tab the reader isn't looking
+ * at. They keep going, but only get a request slot when no visible-tab request
+ * is waiting — so switching tabs never stalls the tab on screen.
+ */
+const backgroundSignals = new WeakSet<AbortSignal>()
+
+/** Mark a search's signal as running in a hidden tab (or visible again). */
+export function setBackground(signal: AbortSignal, background: boolean): void {
+  if (background) backgroundSignals.add(signal)
+  else backgroundSignals.delete(signal)
+}
+
+type Waiter = { resolve: () => void; signal: AbortSignal }
+
+/**
  * One request schedule shared by every call in this module (AIMD): creep the
- * rate up while requests succeed; on a 429, halve it and pause everyone
+ * rate up while requests succeed; on a 429, slow down and pause everyone
  * briefly, so a throttled client stops spending its budget on rejections.
+ * Waiting requests are released one slot at a time, visible tab first.
  */
 const pacer = {
   rate: 8, // requests per second — Wikimedia allows a short burst above the sustained rate
   min: 1,
   max: 12,
   nextSlot: 0,
-  async wait(signal: AbortSignal) {
-    const now = performance.now()
-    const slot = Math.max(now, this.nextSlot)
-    this.nextSlot = slot + 1000 / this.rate
-    if (slot > now) await sleep(slot - now, signal)
+  queue: [] as Waiter[],
+  timer: null as ReturnType<typeof setTimeout> | null,
+  wait(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'))
+    return new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = { resolve, signal }
+      this.queue.push(waiter)
+      signal.addEventListener(
+        'abort',
+        () => {
+          const i = this.queue.indexOf(waiter)
+          if (i !== -1) this.queue.splice(i, 1)
+          reject(new DOMException('Aborted', 'AbortError'))
+        },
+        { once: true },
+      )
+      this.schedule()
+    })
+  },
+  /** Release the next waiter at the next free slot. */
+  schedule() {
+    if (this.timer || !this.queue.length) return
+    this.timer = setTimeout(() => {
+      this.timer = null
+      // Visible-tab requests first; hidden tabs only when none are waiting.
+      let i = this.queue.findIndex((w) => !backgroundSignals.has(w.signal))
+      if (i === -1) i = 0
+      const [waiter] = this.queue.splice(i, 1)
+      if (waiter) {
+        this.nextSlot = performance.now() + 1000 / this.rate
+        waiter.resolve()
+      }
+      this.schedule()
+    }, Math.max(0, this.nextSlot - performance.now()))
   },
   succeeded() {
     // Slow climb: at ~5 req/s this regains 1 req/s every ~4 seconds.
     this.rate = Math.min(this.max, this.rate + 0.05)
   },
   lastThrottle: -Infinity,
-  throttled() {
+  /** `retryAfterMs`: how long Wikimedia asked us to wait (`Retry-After`), if it said. */
+  throttled(retryAfterMs = 3000) {
     const now = performance.now()
-    this.nextSlot = Math.max(this.nextSlot, now + 3000)
+    this.nextSlot = Math.max(this.nextSlot, now + Math.min(Math.max(retryAfterMs, 1000), 30000))
+    // Push the pending release back to the new slot.
+    if (this.timer) {
+      clearTimeout(this.timer)
+      this.timer = null
+      this.schedule()
+    }
     // Several in-flight requests hit the same limit at once — count it as one signal.
     if (now - this.lastThrottle < 1000) return
     this.lastThrottle = now
@@ -91,7 +155,7 @@ export function isRateLimited(): boolean {
 }
 
 /** Paced `fetch` that retries when rate-limited (429) or overloaded (503). */
-async function pacedFetch(url: string, signal: AbortSignal): Promise<Response> {
+export async function pacedFetch(url: string, signal: AbortSignal): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     await pacer.wait(signal)
     const response = await fetch(url, { signal })
@@ -100,7 +164,8 @@ async function pacedFetch(url: string, signal: AbortSignal): Promise<Response> {
       pacer.succeeded()
       return response
     }
-    pacer.throttled()
+    const retryAfter = Number(response.headers.get('Retry-After'))
+    pacer.throttled(retryAfter > 0 ? retryAfter * 1000 : undefined)
     if (attempt >= MAX_ATTEMPTS) return response
   }
 }
@@ -221,7 +286,7 @@ export function parseSourceInput(input: string): SourceQuery | null {
   }
 }
 
-async function actionApi(host: string, params: Record<string, string>, signal: AbortSignal) {
+export async function actionApi(host: string, params: Record<string, string>, signal: AbortSignal) {
   const qs = new URLSearchParams({ format: 'json', formatversion: '2', origin: '*', ...params })
   for (let attempt = 1; ; attempt++) {
     const response = await pacedFetch(`https://${host}/w/api.php?${qs}`, signal)
@@ -230,6 +295,14 @@ async function actionApi(host: string, params: Record<string, string>, signal: A
     // The Action API can also report its own rate limit as a 200 with an error body.
     if (data.error?.code === 'ratelimited' && attempt < MAX_ATTEMPTS) {
       pacer.throttled()
+      continue
+    }
+    // Wikipedia's search engine caps how many searches one visitor runs at
+    // once; over it, it answers "too busy" (also as a 200). That's a queue,
+    // not a rate limit — wait a moment (longer each time, jittered so waiting
+    // searches don't all come back together) without slowing everything else.
+    if (data.error?.code === 'cirrussearch-too-busy-error' && attempt < MAX_ATTEMPTS) {
+      await sleep(Math.min(500 * attempt, 4000) + Math.random() * 500, signal)
       continue
     }
     if (data.error) throw new Error(data.error.info ?? data.error.code)
@@ -484,7 +557,7 @@ function pageviewsRange(): { start: string; end: string } {
 }
 
 /** User pageviews over the last 12 full months. */
-export async function fetchAnnualViews(citation: Citation, signal: AbortSignal): Promise<number | null> {
+export async function fetchAnnualViews(citation: Pick<Citation, 'title' | 'host'>, signal: AbortSignal): Promise<number | null> {
   const { start, end } = pageviewsRange()
   const article = encodeURIComponent(citation.title.replace(/ /g, '_'))
   // No custom headers here either: wikimedia.org answers the CORS preflight with HTTP 405.
@@ -568,11 +641,19 @@ function probeIndices(lo: number, hi: number, count: number): number[] {
  * added (the search finds *a* boundary if it was removed and re-added). Returns
  * `null` when the URL isn't literally in the wikitext (e.g. built by a template).
  *
- * K-ary search: each request fetches `BISECT_BATCH` revisions' wikitext, so a
- * 1,000-revision history takes ~4 requests instead of ~10.
+ * History is read newest first, 500 revisions a page, and paging stops at the
+ * first page whose oldest revision doesn't cite the source yet — most
+ * citations are recent, so a 10,000-revision article usually costs one page,
+ * not twenty. Then a k-ary search: each request fetches `BISECT_BATCH`
+ * revisions' wikitext, so 500 revisions take ~4 requests instead of ~9.
  */
 export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Promise<CitedByInfo | null> {
-  const revisions: CitedByInfo[] = []
+  const cites = citationMatcher(citation)
+  const newestFirst: CitedByInfo[] = []
+  /** Whether the oldest revision read so far lacks the citation — the boundary is then inside what's read. */
+  let foundStart = false
+  /** The oldest revision read has the citation. */
+  let oldestHas = false
   let cont: Record<string, string> = {}
   for (let page = 0; page < 40; page++) {
     const data = await actionApi(
@@ -583,26 +664,38 @@ export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Pro
         titles: citation.title,
         rvprop: 'ids|timestamp|user',
         rvlimit: 'max',
-        rvdir: 'newer',
         ...cont,
       },
       signal,
     )
-    revisions.push(...(data.query?.pages?.[0]?.revisions ?? []))
+    const batch: CitedByInfo[] = data.query?.pages?.[0]?.revisions ?? []
+    if (!batch.length) break
+    newestFirst.push(...batch)
+    const oldest = batch[batch.length - 1]
+
+    // One content request per page: the page's oldest revision (and, first time, the newest).
+    const probes = page === 0 ? [newestFirst[0].revid, oldest.revid] : [oldest.revid]
+    const results = await revisionsContaining(citation.host, [...new Set(probes)], cites, signal)
+    if (page === 0 && results.get(newestFirst[0].revid) !== true) return null // Not (literally) in the current article.
+    oldestHas = results.get(oldest.revid) === true
+    if (results.get(oldest.revid) === false) {
+      foundStart = true
+      break
+    }
     if (!data.continue) break
     cont = data.continue
   }
-  if (!revisions.length) return null
+  if (!newestFirst.length) return null
 
-  const cites = citationMatcher(citation)
+  const revisions = newestFirst.reverse()
   // Invariant: revisions[lo] lacks the citation (-1 = before the first revision); revisions[hi] has it.
-  let lo = -1
+  let lo = foundStart ? 0 : -1
   let hi = revisions.length - 1
-  let firstRound = true
+  // History ran out and its first revision already had it: it was there from the start.
+  if (!foundStart && oldestHas) hi = 0
 
-  while (hi - lo > 1 || firstRound) {
-    // Probes are ascending, and the last one is always `hi` — the latest revision on round one.
-    const probes = probeIndices(lo, hi, BISECT_BATCH)
+  while (hi - lo > 1) {
+    const probes = probeIndices(lo, hi - 1, BISECT_BATCH)
     const results = await revisionsContaining(
       citation.host,
       probes.map((i) => revisions[i].revid),
@@ -610,10 +703,6 @@ export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Pro
       signal,
     )
     const has = (i: number) => results.get(revisions[i].revid)
-
-    if (firstRound && has(hi) !== true) return null // Not (literally) in the current article.
-    firstRound = false
-
     const nextHi = probes.find((i) => has(i) === true) ?? hi
     const misses = probes.filter((i) => i < nextHi && has(i) === false)
     const nextLo = misses.length ? misses[misses.length - 1] : lo

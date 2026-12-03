@@ -8,7 +8,9 @@ import {
   CdxMessage,
   CdxProgressBar,
   CdxSearchInput,
+  CdxTab,
   CdxTable,
+  CdxTabs,
   CdxToggleSwitch,
 } from '@wikimedia/codex'
 import { TableRowIdentifier } from '@wikimedia/codex'
@@ -33,16 +35,23 @@ import {
   fetchWikipedias,
   findCitations,
   isRateLimited,
+  MAJOR_LANGS,
   MAX_RESULTS,
   parseSourceInput,
   type Citation,
   type CitedByInfo,
+  setBackground,
+  type SourceQuery,
+  type Wiki,
 } from './citations'
 import { loadCachedCheck, saveCachedCheck } from './resultsCache'
 import LanguageFilter, { type LanguageOption } from './LanguageFilter.vue'
 import ShareSummaryDialog from './ShareSummaryDialog.vue'
 import SummaryBadge from './SummaryBadge.vue'
 import type { CitationSummary } from './summary'
+import AuthorResults from './AuthorResults.vue'
+import PublisherResults from './PublisherResults.vue'
+import { parseOrcid } from './sources'
 
 definePage({
   meta: {
@@ -55,6 +64,49 @@ definePage({
 
 const input = ref('')
 const inputError = ref<string | null>(null)
+
+/**
+ * What was last submitted — every tab reads it, so editing the field doesn't
+ * change results until "Check". Each submission starts every tab's search at
+ * once; the open tab's requests go first (see `setBackground`).
+ */
+const submitted = ref('')
+/** An ORCID iD was submitted: only the Author tab applies. */
+const submittedOrcid = computed(() => parseOrcid(submitted.value))
+
+type Tab = 'reference' | 'publisher' | 'author'
+const TABS: Tab[] = ['reference', 'publisher', 'author']
+const activeTab = ref<Tab>('reference')
+
+function submit() {
+  const value = input.value.trim()
+  if (parseOrcid(value)) {
+    activeTab.value = 'author'
+  } else if (!parseSourceInput(value)) {
+    inputError.value =
+      'Enter a valid URL or ORCID iD, for example https://www.nature.com/articles/nature14539'
+    return
+  }
+  inputError.value = null
+  submitted.value = value
+}
+
+const publisherBusy = ref(false)
+const authorBusy = ref(false)
+/** "Publisher (searching)" while a search runs, so a hidden tab's progress shows. */
+const tabLabel = (label: string, searching: boolean) => (searching ? `${label} (searching)` : label)
+
+/** Submission the Reference tab last ran for. */
+let referenceCheckedFor = ''
+watch([activeTab, submitted], () => {
+  // A check keeps running while another tab is open, yielding to that tab's requests.
+  if (abort) setBackground(abort.signal, activeTab.value !== 'reference')
+  // Every submission starts the check, whichever tab is open.
+  if (!submitted.value || submittedOrcid.value) return
+  if (referenceCheckedFor === submitted.value) return
+  referenceCheckedFor = submitted.value
+  void check()
+})
 
 type Phase = 'idle' | 'searching' | 'enriching' | 'done' | 'error'
 const phase = ref<Phase>('idle')
@@ -99,10 +151,12 @@ onBeforeUnmount(() => {
 // `?url=…` (e.g. from a shared badge) pre-fills the field and runs the check.
 const route = useRoute()
 onMounted(() => {
+  const tab = route.query.tab
+  if (typeof tab === 'string' && TABS.includes(tab as Tab)) activeTab.value = tab as Tab
   const url = route.query.url
   if (typeof url === 'string' && url.trim()) {
     input.value = url
-    void check()
+    submit()
   }
 })
 
@@ -154,20 +208,23 @@ function prefetchAnchor(row: Citation) {
     .catch(() => anchorRequested.delete(row.key))
 }
 
+/** Every Wikipedia was searched, not just the `MAJOR_LANGS` ones. */
+const searchedAll = ref(false)
+const allWikisCount = ref(0)
+/** The check on screen, for "Search all Wikipedias" to add to. */
+let checkedQuery: { source: SourceQuery; cacheKey: string } | null = null
+
 async function check(options: { refresh?: boolean } = {}) {
-  const source = parseSourceInput(input.value)
-  if (!source) {
-    inputError.value = 'Enter a valid URL, for example https://www.nature.com/articles/nature14539'
-    return
-  }
-  inputError.value = null
-  checkedSource.value = input.value.trim()
+  const source = parseSourceInput(submitted.value)
+  if (!source) return
+  checkedSource.value = submitted.value
   // Match the work by its DOI unless "Exact URL only" is on.
   source.byDoi = Boolean(source.doi) && !exactUrlOnly.value
   checkedByDoi.value = source.byDoi
 
   abort?.abort()
   abort = new AbortController()
+  setBackground(abort.signal, activeTab.value !== 'reference')
   const { signal } = abort
 
   rows.value = []
@@ -177,6 +234,7 @@ async function check(options: { refresh?: boolean } = {}) {
   wikisSearched.value = 0
   wikisFailed.value = 0
   wikisTotal.value = 0
+  searchedAll.value = false
   errorMessage.value = null
   cachedAt.value = null
   expanded.value = new Set()
@@ -185,6 +243,7 @@ async function check(options: { refresh?: boolean } = {}) {
   const cacheKey = source.byDoi
     ? `doi:${source.doi!.toLowerCase()}`
     : `${source.domainOnly ? 'domain:' : ''}${source.normalized}`
+  checkedQuery = { source, cacheKey }
   const cached = options.refresh ? null : loadCachedCheck(cacheKey)
   if (cached) {
     rows.value = cached.rows
@@ -193,69 +252,106 @@ async function check(options: { refresh?: boolean } = {}) {
     wikisTotal.value = cached.wikisTotal
     wikisSearched.value = cached.wikisTotal
     enriched.value = cached.rows.length
+    // Entries saved before tiered searching covered every wiki.
+    searchedAll.value = cached.searchedAll ?? true
     cachedAt.value = cached.savedAt
     phase.value = 'done'
+    allWikisCount.value = (await fetchWikipedias()).length
     return
   }
 
   phase.value = 'searching'
-
   try {
     const wikis = await fetchWikipedias()
     if (signal.aborted) return
-    wikisTotal.value = wikis.length
-
-    // Rows start enriching as soon as they're found, while other wikis are still being searched.
-    const enrich = createLimiter(3)
-    const enriching: Promise<void>[] = []
-
-    await findCitations(
-      wikis,
-      source,
+    allWikisCount.value = wikis.length
+    // The largest Wikipedias first — a few dozen requests instead of ~350.
+    await sweep(
+      wikis.filter((wiki) => MAJOR_LANGS.includes(wiki.lang)),
       signal,
-      (hits, total) => {
-        totalFound.value += total
-        // Cap each wiki as well as the total, so one big wiki (a DOI cited in
-        // hundreds of English articles) can't crowd out every other language.
-        const room = Math.max(Math.min(MAX_PER_WIKI, MAX_RESULTS - rows.value.length), 0)
-        if (total > room) truncated.value = true
-        const added = hits.slice(0, room)
-        if (!added.length) return
-        rows.value.push(...added)
-        // Reactive proxies, so background updates re-render their row.
-        const proxies = rows.value.slice(-added.length)
-        // One wiki's hits per call — one request for all their Wikidata IDs.
-        enriching.push(assignWikidataIds(proxies, signal))
-        for (const row of proxies) {
-          enriching.push(enrich(() => enrichRow(row, signal)))
-        }
-      },
-      (ok) => {
-        wikisSearched.value++
-        if (!ok) wikisFailed.value++
-      },
     )
-    if (signal.aborted) return
-
-    phase.value = 'enriching'
-    await Promise.all(enriching)
-    if (signal.aborted) return
-    phase.value = 'done'
-
-    // Only cache complete, error-free checks — a partial result would stick for a day.
-    const clean = !wikisFailed.value && rows.value.every((r) => !r.viewsFailed && !r.citedByFailed)
-    if (clean) {
-      saveCachedCheck(cacheKey, {
-        wikisTotal: wikisTotal.value,
-        truncated: truncated.value,
-        totalFound: totalFound.value,
-        rows: rows.value,
-      })
-    }
   } catch (err) {
     if (signal.aborted) return
     errorMessage.value = err instanceof Error ? err.message : String(err)
     phase.value = 'error'
+  }
+}
+
+/** The long tail: every Wikipedia not searched yet, added to the results on screen. */
+async function searchRemaining() {
+  if (!checkedQuery) return
+  abort?.abort()
+  abort = new AbortController()
+  setBackground(abort.signal, activeTab.value !== 'reference')
+  const { signal } = abort
+  cachedAt.value = null
+  searchedAll.value = true
+  try {
+    const wikis = (await fetchWikipedias()).filter((wiki) => !MAJOR_LANGS.includes(wiki.lang))
+    if (signal.aborted) return
+    await sweep(wikis, signal, { adding: true })
+  } catch (err) {
+    if (signal.aborted) return
+    errorMessage.value = err instanceof Error ? err.message : String(err)
+    phase.value = 'error'
+  }
+}
+
+/** Search `wikis`, enrich what's found, and save the finished check. */
+async function sweep(wikis: Wiki[], signal: AbortSignal, options: { adding?: boolean } = {}) {
+  const { source, cacheKey } = checkedQuery!
+  phase.value = 'searching'
+  wikisSearched.value = options.adding ? wikisTotal.value : 0
+  wikisTotal.value = (options.adding ? wikisTotal.value : 0) + wikis.length
+  wikisFailed.value = 0
+
+  // Rows start enriching as soon as they're found, while other wikis are still being searched.
+  const enrich = createLimiter(3)
+  const enriching: Promise<void>[] = []
+
+  await findCitations(
+    wikis,
+    source,
+    signal,
+    (hits, total) => {
+      totalFound.value += total
+      // Cap each wiki as well as the total, so one big wiki (a DOI cited in
+      // hundreds of English articles) can't crowd out every other language.
+      const room = Math.max(Math.min(MAX_PER_WIKI, MAX_RESULTS - rows.value.length), 0)
+      if (total > room) truncated.value = true
+      const added = hits.slice(0, room)
+      if (!added.length) return
+      rows.value.push(...added)
+      // Reactive proxies, so background updates re-render their row.
+      const proxies = rows.value.slice(-added.length)
+      // One wiki's hits per call — one request for all their Wikidata IDs.
+      enriching.push(assignWikidataIds(proxies, signal))
+      for (const row of proxies) {
+        enriching.push(enrich(() => enrichRow(row, signal)))
+      }
+    },
+    (ok) => {
+      wikisSearched.value++
+      if (!ok) wikisFailed.value++
+    },
+  )
+  if (signal.aborted) return
+
+  phase.value = 'enriching'
+  await Promise.all(enriching)
+  if (signal.aborted) return
+  phase.value = 'done'
+
+  // Only cache complete, error-free checks — a partial result would stick for a day.
+  const clean = !wikisFailed.value && rows.value.every((r) => !r.viewsFailed && !r.citedByFailed)
+  if (clean) {
+    saveCachedCheck(cacheKey, {
+      wikisTotal: wikisTotal.value,
+      truncated: truncated.value,
+      totalFound: totalFound.value,
+      searchedAll: searchedAll.value,
+      rows: rows.value,
+    })
   }
 }
 
@@ -554,7 +650,8 @@ const statusText = computed(() => {
   const details = rows.value.length ? ` · Loaded details for ${enriched.value} of ${rows.value.length}` : ''
   if (phase.value === 'searching') {
     if (!wikisTotal.value) return 'Loading the list of Wikipedias…'
-    return `Searched ${wikisSearched.value} of ${wikisTotal.value} Wikipedias${details}…`
+    const which = searchedAll.value ? 'Wikipedias' : 'largest Wikipedias'
+    return `Searched ${wikisSearched.value} of ${wikisTotal.value} ${which}${details}…`
   }
   if (phase.value === 'enriching') return `Loading details (${enriched.value} of ${rows.value.length})…`
   return ''
@@ -566,19 +663,19 @@ const statusText = computed(() => {
     <p>Use this tool to check how a reference has been used on Wikipedia.</p>
 
     <CdxField :status="inputError ? 'error' : 'default'" :messages="{ error: inputError ?? '' }">
-      <template #label>Insert source URL</template>
+      <template #label>Insert source URL or ORCID iD</template>
       <CdxSearchInput
         v-model="input"
         :start-icon="cdxIconLink"
         use-button
         button-label="Check"
         placeholder="https://www.example.com/article"
-        @submit-click="check()"
+        @submit-click="submit()"
       />
     </CdxField>
 
     <!-- Only meaningful when the URL carries a DOI: then other links to the same work count too. -->
-    <div v-if="inputDoi" class="cited__match">
+    <div v-if="inputDoi && (!submitted || activeTab === 'reference')" class="cited__match">
       <CdxToggleSwitch v-model="exactUrlOnly">
         Exact URL only
         <!-- One description for both states, so the switch doesn't jump when toggled. -->
@@ -589,145 +686,165 @@ const statusText = computed(() => {
       </CdxToggleSwitch>
     </div>
 
-    <div v-if="busy" class="cited__status" role="status">
-      <CdxProgressBar inline :aria-label="statusText" />
-      <small>{{ statusText }}</small>
-    </div>
+    <CdxTabs v-if="submitted" v-model:active="activeTab" class="cited__tabs">
+      <CdxTab name="reference" :label="tabLabel('Reference', busy)" :disabled="Boolean(submittedOrcid)">
+        <div v-if="busy" class="cited__status" role="status">
+          <CdxProgressBar inline :aria-label="statusText" />
+          <small>{{ statusText }}</small>
+        </div>
 
-    <CdxMessage v-if="phase === 'error'" type="error" :allow-user-dismiss="false" class="cited__message">
-      Couldn't complete the check: {{ errorMessage }}
-    </CdxMessage>
+        <CdxMessage v-if="phase === 'error'" type="error" :allow-user-dismiss="false" class="cited__message">
+          Couldn't complete the check: {{ errorMessage }}
+        </CdxMessage>
 
-    <CdxMessage
-      v-else-if="phase !== 'searching' && phase !== 'idle' && !rows.length"
-      :allow-user-dismiss="false"
-      class="cited__message"
-    >
-      This URL isn't cited in any article across {{ wikisTotal }} Wikipedias.
-    </CdxMessage>
+        <CdxMessage
+          v-else-if="phase !== 'searching' && phase !== 'idle' && !rows.length"
+          :allow-user-dismiss="false"
+          class="cited__message"
+        >
+          This URL isn't cited in any article across
+          {{ searchedAll ? `${wikisTotal}` : `the ${wikisTotal} largest` }} Wikipedias.
+          <CdxButton v-if="!searchedAll" weight="quiet" action="progressive" size="small" @click="searchRemaining">
+            Search all {{ allWikisCount }} Wikipedias
+          </CdxButton>
+        </CdxMessage>
 
-    <template v-if="rows.length">
-      <div v-if="summary" class="cited__summary">
-        <SummaryBadge :summary="summary" size="compact" :show-count="false" />
-        <ul class="cited__summary-stats">
-          <li v-for="stat in summaryStats" :key="stat.key" class="cited__summary-stat">
-            <CdxIcon :icon="stat.icon" size="small" />
-            {{ stat.label }}
-          </li>
-        </ul>
-      </div>
-
-      <p v-if="filterNote" class="cited__filter-note">
-        <small>{{ filterNote }}</small>
-        <CdxButton weight="quiet" action="progressive" size="small" @click="languageFilter = []">
-          Show all languages
-        </CdxButton>
-      </p>
-
-      <CdxTable
-        :sort="sort"
-        @update:sort="onSort"
-        class="cited__table"
-        caption="Citations"
-        :columns="columns"
-        :data="tableData"
-      >
-        <template #header>
-          <div class="cited__table-actions">
-            <LanguageFilter v-model="languageFilter" :options="languageOptions" :disabled="busy" />
-            <CdxButton action="progressive" weight="primary" :disabled="busy" @click="shareOpen = true">
-              Share summary
-            </CdxButton>
+        <template v-if="rows.length">
+          <div v-if="summary" class="cited__summary">
+            <SummaryBadge :summary="summary" size="compact" :show-count="false" />
+            <ul class="cited__summary-stats">
+              <li v-for="stat in summaryStats" :key="stat.key" class="cited__summary-stat">
+                <CdxIcon :icon="stat.icon" size="small" />
+                {{ stat.label }}
+              </li>
+            </ul>
           </div>
-        </template>
 
-        <template #item-article="{ row }">
-          <div class="cited__article" :class="`cited__article--${row.kind}`">
-            <CdxButton
-              v-if="row.others"
-              weight="quiet"
-              size="small"
-              class="cited__toggle"
-              :aria-expanded="expanded.has(row.groupKey)"
-              :aria-label="`${expanded.has(row.groupKey) ? 'Hide' : 'Show'} ${row.others} other language${row.others === 1 ? '' : 's'}`"
-              @click="toggleGroup(row.groupKey)"
-            >
-              <CdxIcon :icon="expanded.has(row.groupKey) ? cdxIconCollapse : cdxIconExpand" size="small" />
+          <p v-if="filterNote" class="cited__filter-note">
+            <small>{{ filterNote }}</small>
+            <CdxButton weight="quiet" action="progressive" size="small" @click="languageFilter = []">
+              Show all languages
             </CdxButton>
-            <a
-              :href="articleHref(row.row)"
-              target="_blank"
-              rel="noopener"
-              @pointerenter="prefetchAnchor(row.row)"
-              @focus="prefetchAnchor(row.row)"
-            >
-              {{ row.article }}
-            </a>
-          </div>
+          </p>
+
+          <CdxTable
+            :sort="sort"
+            @update:sort="onSort"
+            class="cited__table"
+            caption="Citations"
+            :columns="columns"
+            :data="tableData"
+          >
+            <template #header>
+              <div class="cited__table-actions">
+                <LanguageFilter v-model="languageFilter" :options="languageOptions" :disabled="busy" />
+                <CdxButton action="progressive" weight="primary" :disabled="busy" @click="shareOpen = true">
+                  Share summary
+                </CdxButton>
+              </div>
+            </template>
+
+            <template #item-article="{ row }">
+              <div class="cited__article" :class="`cited__article--${row.kind}`">
+                <CdxButton
+                  v-if="row.others"
+                  weight="quiet"
+                  size="small"
+                  class="cited__toggle"
+                  :aria-expanded="expanded.has(row.groupKey)"
+                  :aria-label="`${expanded.has(row.groupKey) ? 'Hide' : 'Show'} ${row.others} other language${row.others === 1 ? '' : 's'}`"
+                  @click="toggleGroup(row.groupKey)"
+                >
+                  <CdxIcon :icon="expanded.has(row.groupKey) ? cdxIconCollapse : cdxIconExpand" size="small" />
+                </CdxButton>
+                <a
+                  :href="articleHref(row.row)"
+                  target="_blank"
+                  rel="noopener"
+                  @pointerenter="prefetchAnchor(row.row)"
+                  @focus="prefetchAnchor(row.row)"
+                >
+                  {{ row.article }}
+                </a>
+              </div>
+            </template>
+
+            <template #item-language="{ row }">
+              {{ row.language }}
+              <!-- Collapsed: the row stands for the whole group. Expanded: just this language. -->
+              <span v-if="row.representsGroup" class="cited__pending">+{{ row.others }} more</span>
+            </template>
+
+            <template #item-views="{ row }">
+              <span v-if="row.views === undefined" class="cited__pending">Loading…</span>
+              <span v-else-if="!row.representsGroup && row.row.viewsFailed" class="cited__pending">Couldn't load</span>
+              <span v-else-if="row.views === null" class="cited__pending">—</span>
+              <template v-else>{{ row.views.toLocaleString('en') }}</template>
+            </template>
+
+            <template #item-citedOn="{ row }">
+              <span v-if="row.citedOn === undefined" class="cited__pending">Loading…</span>
+              <span v-else-if="!row.representsGroup && row.row.citedByFailed" class="cited__pending">
+                Couldn't load
+              </span>
+              <span v-else-if="row.citedOn === null" class="cited__pending">Unknown</span>
+              <!-- "2025-05-30 by Alice": the date links to the edit, the name to the editor. -->
+              <span v-else class="cited__cited-on">
+                <a :href="diffHref(row.citedOn.host, row.citedOn.info.revid)" target="_blank" rel="noopener">{{
+                  citedOnDate(row.citedOn.info.timestamp)
+                }}</a>
+                <span class="cited__by">
+                  by
+                  <a
+                    class="cited__editor"
+                    :href="userHref(row.citedOn.host, row.citedOn.info.user)"
+                    target="_blank"
+                    rel="noopener"
+                    >{{ row.citedOn.info.user }}</a
+                  >
+                </span>
+              </span>
+            </template>
+          </CdxTable>
+
+          <p v-if="truncated" class="cited__note">
+            <small>
+              Showing {{ rows.length }} of {{ totalFound.toLocaleString('en') }} citing articles (at most
+              {{ MAX_PER_WIKI }} per language).
+            </small>
+          </p>
+
+          <p v-if="!busy && (cachedAt || !searchedAll)" class="cited__note cited__cached">
+            <small v-if="!searchedAll">From the {{ wikisTotal }} largest Wikipedias.</small>
+            <small v-if="cachedAt">Saved results from {{ timeFormat.format(new Date(cachedAt)) }}.</small>
+            <CdxButton v-if="!searchedAll" weight="quiet" action="progressive" size="small" @click="searchRemaining">
+              Search all {{ allWikisCount }} Wikipedias
+            </CdxButton>
+            <CdxButton v-if="cachedAt" weight="quiet" action="progressive" size="small" @click="check({ refresh: true })">
+              Check again
+            </CdxButton>
+          </p>
         </template>
 
-        <template #item-language="{ row }">
-          {{ row.language }}
-          <!-- Collapsed: the row stands for the whole group. Expanded: just this language. -->
-          <span v-if="row.representsGroup" class="cited__pending">+{{ row.others }} more</span>
-        </template>
+        <CdxMessage
+          v-if="!busy && wikisFailed"
+          type="warning"
+          :allow-user-dismiss="false"
+          class="cited__message"
+        >
+          {{ wikisFailed }} of {{ wikisTotal }} Wikipedias couldn't be searched, so some citations may be
+          missing. Try checking again in a minute.
+        </CdxMessage>
+      </CdxTab>
 
-        <template #item-views="{ row }">
-          <span v-if="row.views === undefined" class="cited__pending">Loading…</span>
-          <span v-else-if="!row.representsGroup && row.row.viewsFailed" class="cited__pending">Couldn't load</span>
-          <span v-else-if="row.views === null" class="cited__pending">—</span>
-          <template v-else>{{ row.views.toLocaleString('en') }}</template>
-        </template>
+      <CdxTab name="publisher" :label="tabLabel('Publisher', publisherBusy)" :disabled="Boolean(submittedOrcid)">
+        <PublisherResults :source="submittedOrcid ? '' : submitted" :active="activeTab === 'publisher'" @busy="publisherBusy = $event" />
+      </CdxTab>
 
-        <template #item-citedOn="{ row }">
-          <span v-if="row.citedOn === undefined" class="cited__pending">Loading…</span>
-          <span v-else-if="!row.representsGroup && row.row.citedByFailed" class="cited__pending">
-            Couldn't load
-          </span>
-          <span v-else-if="row.citedOn === null" class="cited__pending">Unknown</span>
-          <!-- "2025-05-30 by Alice": the date links to the edit, the name to the editor. -->
-          <span v-else class="cited__cited-on">
-            <a :href="diffHref(row.citedOn.host, row.citedOn.info.revid)" target="_blank" rel="noopener">{{
-              citedOnDate(row.citedOn.info.timestamp)
-            }}</a>
-            <span class="cited__by">
-              by
-              <a
-                class="cited__editor"
-                :href="userHref(row.citedOn.host, row.citedOn.info.user)"
-                target="_blank"
-                rel="noopener"
-                >{{ row.citedOn.info.user }}</a
-              >
-            </span>
-          </span>
-        </template>
-      </CdxTable>
-
-      <p v-if="truncated" class="cited__note">
-        <small>
-          Showing {{ rows.length }} of {{ totalFound.toLocaleString('en') }} citing articles (at most
-          {{ MAX_PER_WIKI }} per language).
-        </small>
-      </p>
-
-      <p v-if="cachedAt" class="cited__note cited__cached">
-        <small>Saved results from {{ timeFormat.format(new Date(cachedAt)) }}.</small>
-        <CdxButton weight="quiet" action="progressive" size="small" @click="check({ refresh: true })">
-          Check again
-        </CdxButton>
-      </p>
-    </template>
-
-    <CdxMessage
-      v-if="!busy && wikisFailed"
-      type="warning"
-      :allow-user-dismiss="false"
-      class="cited__message"
-    >
-      {{ wikisFailed }} of {{ wikisTotal }} Wikipedias couldn't be searched, so some citations may be
-      missing. Try checking again in a minute.
-    </CdxMessage>
+      <CdxTab name="author" :label="tabLabel('Author', authorBusy)">
+        <AuthorResults :source="submitted" :active="activeTab === 'author'" @busy="authorBusy = $event" />
+      </CdxTab>
+    </CdxTabs>
 
     <ShareSummaryDialog v-if="summary" v-model:open="shareOpen" :summary="summary" />
   </PlainWrapper>
@@ -737,6 +854,10 @@ const statusText = computed(() => {
 /* Same 16px stacking as CdxField gives the field above it. */
 .cited__match {
   margin-top: var(--spacing-100);
+}
+
+.cited__tabs {
+  margin-top: var(--spacing-150);
 }
 
 .cited__status {
@@ -899,6 +1020,7 @@ const statusText = computed(() => {
 }
 
 .cited__cached {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: var(--spacing-50);
