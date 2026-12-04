@@ -457,7 +457,7 @@ const filterNote = computed(() => {
   if (!languageFilter.value.length) return null
   const shown = visibleRows.value.length
   const languages = languageFilter.value.length
-  return `Showing ${shown} of ${rows.value.length} citations, in ${languages} of ${languageOptions.value.length} languages.`
+  return `Showing ${shown} of ${rows.value.length} citations, from ${languages} of ${languageOptions.value.length} Wikipedias.`
 })
 
 const groups = computed<TopicGroup[]>(() => {

@@ -3,10 +3,11 @@
  *
  * No index records who wrote a cited source, so this works in two passes:
  * 1. Find candidate articles per wiki — a name search (references render as
- *    "Chang, Kenneth", which the search index sees), plus, for ORCID holders,
- *    `insource:` searches for the DOIs of their works.
- * 2. Read each candidate's wikitext and keep only citation templates whose
- *    author fields match the name, or whose DOI is one of the ORCID's works.
+ *    "Chang, Kenneth", which the search index sees), plus searches for the
+ *    DOIs of their works (an ORCID holder's, and the source being checked).
+ * 2. Read each candidate's wikitext and keep the citations whose author
+ *    fields match the name, or that cite one of the works' DOIs — in a
+ *    template or as plain text.
  *
  * Name matches can't tell two people with the same name apart, so each row
  * records how it matched — the table shows it, and readers can flag mistakes.
@@ -62,6 +63,9 @@ const WIKITEXT_BATCH = 10
 /** `srsearch` is capped at 300 characters — leave room for quoting. */
 const MAX_QUERY_LENGTH = 280
 
+/** Works searched by DOI on every wiki, not only the largest. */
+const DOIS_ON_EVERY_WIKI = 16
+
 const BASIS_RANK: Record<MatchBasis, number> = { orcid: 0, name: 1, initials: 2 }
 
 /** The author's references in one article's wikitext. */
@@ -88,7 +92,33 @@ function referencesByAuthor(
     if (previous && BASIS_RANK[previous.basis] <= BASIS_RANK[basis]) continue
     found.set(key, { reference, citedAs: best ? formatName(best.name) : author.name, basis })
   }
+
+  // Works cited as plain text or a bare link, outside any template — e.g.
+  // "* Gutiérrez De la Torre, S. E. (2021). … https://doi.org/10.3998/…".
+  const lower = wikitext.toLowerCase()
+  const matched = new Set([...found.values()].map(({ reference }) => reference.doi).filter(Boolean))
+  for (const [doi, work] of dois) {
+    if (matched.has(doi) || !containsDoi(lower, doi)) continue
+    found.set(doi, {
+      reference: { title: work.title, url: `https://doi.org/${work.doi}`, doi, publisher: null, date: null },
+      citedAs: author.name,
+      basis: 'orcid',
+    })
+  }
   return [...found.values()]
+}
+
+/** Whether lower-cased wikitext mentions a DOI as a whole (not as the start of a longer one). */
+function containsDoi(lowerText: string, doi: string): boolean {
+  let at = lowerText.indexOf(doi)
+  while (at !== -1) {
+    // A longer DOI continues with a word character, "/" or "-", or "." then
+    // more of it; a sentence's full stop doesn't.
+    const rest = lowerText.slice(at + doi.length, at + doi.length + 2)
+    if (!/^[\w/-]|^\.[\w/-]/.test(rest)) return true
+    at = lowerText.indexOf(doi, at + 1)
+  }
+  return false
 }
 
 // ---------- search ----------
@@ -178,11 +208,17 @@ async function searchWiki(
   signal: AbortSignal,
 ): Promise<AuthorRow[]> {
   const { lang, host, name } = wiki
-  // The name and (on the largest wikis) the ORCID works' DOIs share queries, so
-  // most wikis cost one request.
-  const doiTerms = PRIORITY_LANGS.includes(lang) ? works.map((work) => `insource:"${work.doi.replace(/"/g, '')}"`) : []
+  // Every wiki searches the first few works by DOI (the checked source and
+  // the most-cited); the largest wikis search them all. Most wikis cost two
+  // requests: the name, and the DOIs.
+  const searched = PRIORITY_LANGS.includes(lang) ? works : works.slice(0, DOIS_ON_EVERY_WIKI)
+  // Plain phrases, not `insource:` — search ANDs `insource:` terms even when
+  // joined with OR, so a packed query would need every DOI at once. A cited
+  // DOI shows in the article's text too, so the phrase finds it.
+  const doiTerms = searched.map((work) => `"${work.doi.replace(/"/g, '')}"`)
   const texts = new Map<string, string>()
-  for (const query of packQueries([nameQuery(author), ...doiTerms])) {
+  // The name gets its own query, so a much-cited DOI can't crowd its hits out.
+  for (const query of [nameQuery(author), ...packQueries(doiTerms)]) {
     for (const [title, wikitext] of await searchWithWikitext(host, query, signal)) texts.set(title, wikitext)
   }
 

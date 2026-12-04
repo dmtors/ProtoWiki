@@ -409,28 +409,62 @@ export async function fetchSourceMetadata(url: string, doi: string | null, signa
 /** Works (with DOIs) searched per ORCID — each costs search requests on every wiki checked. */
 export const MAX_AUTHOR_WORKS = 40
 
-/** The ORCID holder's name and works, from OpenAlex. */
+type OrcidWorkGroup = {
+  'external-ids'?: { 'external-id'?: { 'external-id-type': string; 'external-id-value': string }[] }
+  'work-summary'?: { title?: { title?: { value?: string } } }[]
+}
+
+/** DOIs the person listed on their ORCID record itself — some aren't in OpenAlex. */
+async function fetchOrcidRecordWorks(orcid: string, signal: AbortSignal): Promise<AuthorWork[]> {
+  const response = await fetch(`https://pub.orcid.org/v3.0/${orcid}/works`, { signal, headers: { Accept: 'application/json' } })
+  if (!response.ok) return []
+  const { group = [] } = (await response.json()) as { group?: OrcidWorkGroup[] }
+  return group.flatMap((entry) => {
+    const doi = entry['external-ids']?.['external-id']?.find((id) => id['external-id-type'] === 'doi')?.['external-id-value']
+    if (!doi) return []
+    return [{ doi: doi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, ''), title: entry['work-summary']?.[0]?.title?.title?.value ?? doi }]
+  })
+}
+
+/**
+ * The ORCID holder's name and works: their most-cited works from OpenAlex
+ * (the ones Wikipedia most likely cites — not just the newest), plus any DOIs
+ * on their ORCID record that OpenAlex doesn't connect to them.
+ */
 export async function fetchOrcidAuthor(orcid: string, signal: AbortSignal): Promise<OrcidAuthor> {
-  const [authorResponse, worksResponse] = await Promise.all([
+  const [authorResponse, worksResponse, recordWorks] = await Promise.all([
     fetch(`https://api.openalex.org/authors/orcid:${orcid}?select=display_name,works_count`, { signal }),
     fetch(
-      `https://api.openalex.org/works?filter=author.orcid:${orcid},has_doi:true&sort=publication_date:desc&per-page=${MAX_AUTHOR_WORKS}&select=doi,title`,
+      `https://api.openalex.org/works?filter=author.orcid:${orcid},has_doi:true&sort=cited_by_count:desc&per-page=${MAX_AUTHOR_WORKS}&select=doi,title`,
       { signal },
     ),
+    fetchOrcidRecordWorks(orcid, signal).catch(() => [] as AuthorWork[]),
   ])
   if (authorResponse.status === 404) throw new Error(`No author found for ORCID iD ${orcid}`)
   if (!authorResponse.ok) throw new Error(`Couldn't look up ORCID iD ${orcid} (HTTP ${authorResponse.status})`)
   const author = (await authorResponse.json()) as { display_name: string; works_count: number }
-  const works = worksResponse.ok
+  const openAlexWorks = worksResponse.ok
     ? ((await worksResponse.json()) as { results: { doi: string | null; title: string | null }[] }).results
+        .filter((work) => work.doi)
+        .map((work) => ({ doi: work.doi!.replace(/^https?:\/\/doi\.org\//i, ''), title: work.title ?? work.doi! }))
     : []
   return {
     author: { ...splitName(author.display_name), name: author.display_name, orcid },
-    works: works
-      .filter((work) => work.doi)
-      .map((work) => ({ doi: work.doi!.replace(/^https?:\/\/doi\.org\//i, ''), title: work.title ?? work.doi! })),
+    // Leave room for record-only DOIs even when OpenAlex fills the list.
+    works: mergeWorks(openAlexWorks.slice(0, 30), recordWorks, openAlexWorks.slice(30)).slice(0, MAX_AUTHOR_WORKS),
     worksCount: author.works_count,
   }
+}
+
+/** Works from several lists, each DOI once, in the order first seen. */
+export function mergeWorks(...lists: AuthorWork[][]): AuthorWork[] {
+  const seen = new Set<string>()
+  return lists.flat().filter((work) => {
+    const key = work.doi.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
 }
 
 const metadataCache = new Map<string, Promise<SourceMetadata>>()

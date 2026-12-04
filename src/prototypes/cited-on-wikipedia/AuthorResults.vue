@@ -26,6 +26,7 @@ import { loadCachedResult, saveCachedResult } from './resultsCache'
 import {
   orcidAuthor,
   parseOrcid,
+  mergeWorks,
   sourceMetadata,
   splitName,
   type AuthorWork,
@@ -55,6 +56,8 @@ const selectedIndex = ref(0)
 const author = computed<SourceAuthor | null>(() => authors.value[selectedIndex.value] ?? null)
 /** The selected author's works with DOIs (ORCID holders only). */
 const works = ref<AuthorWork[]>([])
+/** The source being checked, when it has a DOI — always among the works searched for its authors. */
+const sourceWork = ref<AuthorWork | null>(null)
 const rows = ref<AuthorRow[]>([])
 const truncated = ref(false)
 /** Every Wikipedia was searched, not just the largest. */
@@ -98,6 +101,7 @@ async function identify(source: string) {
   const { signal } = abort
   authors.value = []
   authorSource.value = null
+  sourceWork.value = null
   rows.value = []
   errorMessage.value = null
   nameFieldOpen.value = false
@@ -113,6 +117,7 @@ async function identify(source: string) {
       const metadata = await sourceMetadata(source.trim(), parsed?.doi ?? null)
       authors.value = metadata.authors
       authorSource.value = metadata.authorSource
+      if (metadata.doi) sourceWork.value = { doi: metadata.doi, title: metadata.title ?? metadata.doi }
     }
     if (signal.aborted) return
     if (!authors.value.length) {
@@ -143,12 +148,16 @@ function searchTypedName() {
   if (!splitName(name).last) return
   authors.value = [{ ...splitName(name), name, orcid: null }]
   authorSource.value = 'manual'
+  // A typed name may be someone else entirely; don't tie the source's DOI to them.
+  sourceWork.value = null
   selectedIndex.value = 0
   nameFieldOpen.value = false
   void search()
 }
 
-const cacheKey = (target: SourceAuthor) => `author:${target.orcid ?? target.name.toLowerCase()}`
+// v2: stricter name matching, plain-text DOI citations, the source's own DOI.
+const cacheKey = (target: SourceAuthor) =>
+  `author:v2:${target.orcid ?? target.name.toLowerCase()}:${sourceWork.value?.doi.toLowerCase() ?? ''}`
 
 async function search(options: { refresh?: boolean } = {}) {
   const target = author.value
@@ -186,7 +195,8 @@ async function search(options: { refresh?: boolean } = {}) {
       fetchWikipedias(),
     ])
     if (signal.aborted) return
-    works.value = found
+    // The checked source first: it's by this author whatever their other works are.
+    works.value = mergeWorks(sourceWork.value ? [sourceWork.value] : [], found)
     allWikisCount.value = wikis.length
     await searchWikis(
       target,
@@ -285,6 +295,7 @@ const timeFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'lo
 
 /** How the author was identified, for the line under their name. */
 const sourceNote = computed(() => {
+  if (authorSource.value === 'openalex' && author.value?.orcid) return "ORCID iD from this source's record in OpenAlex"
   if (authorSource.value === 'site') return "Name from the publisher's website"
   if (authorSource.value === 'wikipedia') return 'Name from how Wikipedia articles cite this source'
   if (authorSource.value === 'manual') return 'Name you entered'
@@ -306,9 +317,9 @@ const articleCount = computed(() => new Set(rows.value.map((row) => `${row.lang}
 // ---------- table ----------
 
 const BASIS: Record<MatchBasis, { label: string; status: 'success' | 'notice' | 'warning'; rank: number; hint: string }> = {
-  orcid: { label: 'ORCID', status: 'success', rank: 0, hint: "The reference's DOI is one of this author's works on ORCID." },
-  name: { label: 'Full name', status: 'notice', rank: 1, hint: 'The reference credits someone with the same full name.' },
-  initials: { label: 'Initials', status: 'warning', rank: 2, hint: 'The reference credits someone with the same family name and initial.' },
+  orcid: { label: 'DOI', status: 'success', rank: 0, hint: "The reference's DOI is one of this author's works." },
+  name: { label: 'Same name', status: 'notice', rank: 1, hint: 'The reference credits someone with the same name. It may be a different person.' },
+  initials: { label: 'Same initials', status: 'warning', rank: 2, hint: 'The reference credits someone with the same family name and initial. It may be a different person.' },
 }
 
 const { flags, flag, unflag } = useFlags()
@@ -358,7 +369,8 @@ const referenceHref = (row: AuthorRow) =>
   row.reference.url ?? (row.reference.doi ? `https://doi.org/${row.reference.doi}` : null)
 
 const flaggedCount = computed(() => tableData.value.filter((item) => item.flag).length)
-const onlyNames = computed(() => rows.value.length > 0 && rows.value.every((row) => row.basis !== 'orcid'))
+/** Rows tied to the author by name alone — they may be someone else with the same name. */
+const nameOnlyCount = computed(() => rows.value.filter((row) => row.basis !== 'orcid').length)
 
 // ---------- flagging ----------
 
@@ -405,10 +417,12 @@ watch(
           ORCID iD
           <a :href="`https://orcid.org/${author.orcid}`" target="_blank" rel="noopener">{{ author.orcid }}</a>
           <template v-if="works.length">
-            · Matching {{ works.length }} {{ plural(works.length, 'work') }} by DOI, and the name in citations
+            · Searching for {{ works.length }} of their {{ plural(works.length, 'work') }} by DOI, and for their name
           </template>
         </template>
-        <template v-else>No ORCID iD found — matching the name in citations</template>
+        <template v-else>
+          No ORCID iD found — searching for their name<template v-if="works.length"> and this source's DOI</template>
+        </template>
         <template v-if="sourceNote"> · {{ sourceNote }}</template>
       </p>
 
@@ -475,9 +489,16 @@ watch(
     </CdxMessage>
 
     <template v-if="rows.length">
-      <CdxMessage v-if="onlyNames" type="warning" :allow-user-dismiss="false" class="author__message">
-        These references are matched by name, so some may be by a different person with the same name. Flag any that
-        look wrong.
+      <CdxMessage v-if="nameOnlyCount" type="warning" :allow-user-dismiss="false" class="author__message">
+        <template v-if="nameOnlyCount === rows.length">
+          These references are matched by name only<template v-if="works.length">: none cites one of the
+          {{ works.length }} works searched by DOI</template>. Some may be by a different person with the same name.
+        </template>
+        <template v-else>
+          {{ nameOnlyCount }} of these references {{ nameOnlyCount === 1 ? 'is' : 'are' }} matched by name only, so
+          {{ nameOnlyCount === 1 ? 'it' : 'they' }} may be by a different person with the same name.
+        </template>
+        Flag any that look wrong.
       </CdxMessage>
 
       <CdxTable

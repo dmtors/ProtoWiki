@@ -172,9 +172,16 @@ function familyNameMatches(citedLast: string, author: PersonName): boolean {
 /** Does a cited name refer to the author? */
 export function matchName(cited: PersonName, author: PersonName): 'name' | 'initials' | null {
   if (!familyNameMatches(cited.last, author)) return null
-  const a = givenTokens(author.first)[0]
-  const b = givenTokens(cited.first)[0]
+  const ours = givenTokens(author.first)
+  const theirs = givenTokens(cited.first)
+  const [a, b] = [ours[0], theirs[0]]
   if (!a || !b || a[0] !== b[0]) return null
+  // Middle names or initials both sides give must agree: "John W. Welch" is
+  // not "John J. Welch". One side leaving them out is fine ("John Welch").
+  for (let i = 1; i < Math.min(ours.length, theirs.length); i++) {
+    const [x, y] = [ours[i], theirs[i]]
+    if (x[0] !== y[0] || (x.length > 1 && y.length > 1 && x !== y)) return null
+  }
   if (a.length > 1 && b.length > 1) return a === b ? 'name' : null
   return 'initials'
 }
@@ -183,13 +190,25 @@ export const formatName = ({ first, last }: PersonName) => (first ? `${last}, ${
 
 export const normDoi = (doi: string) => doi.trim().toLowerCase().replace(/^https?:\/\/(dx\.)?doi\.org\//, '')
 
+/** The DOI in a doi.org link, if it is one. */
+const doiFromUrl = (url: string | null) => {
+  const match = url?.match(/^https?:\/\/(?:dx\.)?doi\.org\/(10\.\S+)$/i)
+  if (!match) return null
+  try {
+    return normDoi(decodeURIComponent(match[1]))
+  } catch {
+    return normDoi(match[1])
+  }
+}
+
 export function referenceOf(params: Record<string, string>): AuthorReference | null {
   const title = first(params, TITLE)
   if (!title) return null
   return {
     title,
     url: first(params, URL_KEYS),
-    doi: params.doi ? normDoi(params.doi) : null,
+    // A doi.org link in `url=` names the DOI as surely as `doi=`.
+    doi: params.doi ? normDoi(params.doi) : doiFromUrl(first(params, URL_KEYS)),
     publisher: first(params, PUBLISHER),
     date: first(params, DATE),
   }

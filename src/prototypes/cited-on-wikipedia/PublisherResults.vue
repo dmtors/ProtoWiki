@@ -31,10 +31,68 @@ const phase = ref<Phase>('idle')
 const errorMessage = ref<string | null>(null)
 const domain = ref<string | null>(null)
 const publisherName = ref<string | null>(null)
-const rows = ref<PublisherRow[]>([])
+/** One wiki's answer: its confirmed rows (most-linked first) and its estimated citing articles. */
+interface Pool {
+  lang: string
+  total: number
+  rows: PublisherRow[]
+}
+/** Every wiki that cites the domain, with all its rows — the table shows a share of them. */
+const pools = ref<Pool[]>([])
+
+/**
+ * Split `seats` rows among the pools: one each first, then the rest in
+ * proportion to each wiki's estimated citing articles (largest remainder),
+ * never more than a pool has. So the table reflects where the publisher is
+ * cited most, whichever wiki happened to answer first.
+ */
+function allocate(all: Pool[], seats: number): Map<string, number> {
+  const share = new Map(all.map((pool) => [pool.lang, 0]))
+  let left = seats
+  // One row per language first, biggest wikis first if there are more languages than seats.
+  for (const pool of [...all].sort((a, b) => b.total - a.total)) {
+    if (!left) break
+    if (pool.rows.length) {
+      share.set(pool.lang, 1)
+      left--
+    }
+  }
+  // Then by size; pools that run out hand their seats back for the next round.
+  while (left > 0) {
+    const open = all.filter((pool) => share.get(pool.lang)! < pool.rows.length)
+    if (!open.length) break
+    const weight = open.reduce((sum, pool) => sum + Math.max(pool.total, 1), 0)
+    const quotas = open.map((pool) => ({ pool, exact: (left * Math.max(pool.total, 1)) / weight }))
+    let given = 0
+    for (const { pool, exact } of quotas) {
+      const add = Math.min(Math.floor(exact), pool.rows.length - share.get(pool.lang)!)
+      share.set(pool.lang, share.get(pool.lang)! + add)
+      given += add
+    }
+    if (!given) {
+      // Largest remainders take the last few seats.
+      for (const { pool } of quotas.sort((a, b) => (b.exact % 1) - (a.exact % 1))) {
+        if (given >= left) break
+        if (share.get(pool.lang)! < pool.rows.length) {
+          share.set(pool.lang, share.get(pool.lang)! + 1)
+          given++
+        }
+      }
+      if (!given) break
+    }
+    left -= given
+  }
+  return share
+}
+
+/** The rows the table shows: each wiki's most-linked articles, in its share. */
+const rows = computed<PublisherRow[]>(() => {
+  const share = allocate(pools.value, MAX_RESULTS)
+  return pools.value.flatMap((pool) => pool.rows.slice(0, share.get(pool.lang) ?? 0))
+})
 /** Estimated citing articles across the wikis searched (search hit counts). */
-const estimatedTotal = ref(0)
-const languagesCiting = ref(0)
+const estimatedTotal = computed(() => pools.value.reduce((sum, pool) => sum + pool.total, 0))
+const languagesCiting = computed(() => pools.value.length)
 /** Every Wikipedia was searched, not just the largest. */
 const searchedAll = ref(false)
 const allWikisCount = ref(0)
@@ -48,9 +106,8 @@ const cachedAt = ref<number | null>(null)
 
 interface CachedPublisher {
   publisherName: string | null
-  rows: PublisherRow[]
-  estimatedTotal: number
-  languagesCiting: number
+  /** Only the rows shown — enough to rebuild the same table. */
+  pools: Pool[]
   searchedAll: boolean
 }
 
@@ -64,7 +121,8 @@ onBeforeUnmount(() => {
   clearInterval(rateLimitTimer)
 })
 
-const cacheKey = () => `publisher:${domain.value}`
+// v2: rows are kept per wiki, so each language gets a fair share of the table.
+const cacheKey = () => `publisher:v2:${domain.value}`
 
 async function run(source: string, options: { refresh?: boolean } = {}) {
   checkedFor = source
@@ -73,9 +131,7 @@ async function run(source: string, options: { refresh?: boolean } = {}) {
   setBackground(abort.signal, !props.active)
   const { signal } = abort
 
-  rows.value = []
-  estimatedTotal.value = 0
-  languagesCiting.value = 0
+  pools.value = []
   searchedAll.value = false
   wikisFailed.value = 0
   errorMessage.value = null
@@ -94,9 +150,7 @@ async function run(source: string, options: { refresh?: boolean } = {}) {
   const cached = options.refresh ? null : loadCachedResult<CachedPublisher>(cacheKey())
   if (cached) {
     publisherName.value = cached.publisherName
-    rows.value = cached.rows
-    estimatedTotal.value = cached.estimatedTotal
-    languagesCiting.value = cached.languagesCiting
+    pools.value = cached.pools ?? []
     searchedAll.value = cached.searchedAll
     cachedAt.value = cached.savedAt
     allWikisCount.value = (await fetchWikipedias()).length
@@ -133,7 +187,7 @@ async function searchRemaining() {
   abort = new AbortController()
   setBackground(abort.signal, !props.active)
   const { signal } = abort
-  const searched = new Set(rows.value.map((row) => row.lang))
+  const searched = new Set(pools.value.map((pool) => pool.lang))
   const wikis = (await fetchWikipedias()).filter((wiki) => !MAJOR_LANGS.includes(wiki.lang) && !searched.has(wiki.lang))
   cachedAt.value = null
   searchedAll.value = true
@@ -152,9 +206,7 @@ async function search(wikis: Wiki[], signal: AbortSignal) {
       domain.value!,
       signal,
       (found, total) => {
-        estimatedTotal.value += total
-        languagesCiting.value++
-        rows.value.push(...found.slice(0, Math.max(MAX_RESULTS - rows.value.length, 0)))
+        pools.value.push({ lang: found[0].lang, total, rows: found })
       },
       (ok, wiki) => {
         wikisSearched.value++
@@ -170,11 +222,10 @@ async function search(wikis: Wiki[], signal: AbortSignal) {
     if (signal.aborted) return
     // Only complete, error-free searches are kept — a partial one would stick for a day.
     if (!wikisFailed.value) {
+      const shown = new Set(rows.value.map((row) => row.key))
       saveCachedResult<CachedPublisher>(cacheKey(), {
         publisherName: publisherName.value,
-        rows: rows.value,
-        estimatedTotal: estimatedTotal.value,
-        languagesCiting: languagesCiting.value,
+        pools: pools.value.map((pool) => ({ ...pool, rows: pool.rows.filter((row) => shown.has(row.key)) })),
         searchedAll: searchedAll.value,
       })
     }
@@ -438,9 +489,9 @@ watch(
 
       <p class="publisher__note">
         <small>
-          The {{ rows.length }} most-linked articles that cite {{ domain }} (at most {{ ARTICLES_PER_WIKI }} per
-          language){{ searchedAll ? '' : `, from the ${MAJOR_LANGS.length} largest Wikipedias` }}. Citing-article totals
-          are estimates from Wikipedia search.
+          {{ rows.length }} of the most-linked articles that cite {{ domain }}{{ searchedAll ? '' : `, from the ${MAJOR_LANGS.length} largest Wikipedias` }}.
+          Each language's share of the table follows how many of its articles cite {{ domain }} (at most
+          {{ ARTICLES_PER_WIKI }} per language). Citing-article totals are estimates from Wikipedia search.
           <template v-if="flaggedCount">
             You flagged {{ flaggedCount }} {{ plural(flaggedCount, 'row') }}; flags are saved in this browser only.
           </template>

@@ -2,7 +2,7 @@
 export interface LanguageOption {
   /** Wiki language code, e.g. "ja". */
   value: string
-  /** English name, e.g. "Japanese". */
+  /** English name of the language, e.g. "Japanese" — shown as "Japanese Wikipedia". */
   label: string
   citations: number
 }
@@ -11,7 +11,7 @@ export interface LanguageOption {
 <script setup lang="ts">
 /**
  * Icon-only filter button + dialog with a multiselect lookup of the result's
- * languages. Empty selection = every language included (the default).
+ * Wikipedias, by language ("Japanese Wikipedia"). Empty selection = every language included (the default).
  *
  * Picks are a draft until "Apply"; closing the dialog discards them.
  */
@@ -35,7 +35,7 @@ const draft = ref<string[]>([])
 const allItems = computed<MenuItemData[]>(() =>
   props.options.map((option) => ({
     value: option.value,
-    label: option.label,
+    label: `${option.label} Wikipedia`,
     description: `${option.citations} citation${option.citations === 1 ? '' : 's'}`,
   })),
 )
@@ -86,7 +86,7 @@ function apply() {
 
 const active = computed(() => selected.value.length > 0)
 const buttonLabel = computed(() =>
-  active.value ? `Filter languages (${selected.value.length} selected)` : 'Filter languages',
+  active.value ? `Filter Wikipedia languages (${selected.value.length} selected)` : 'Filter Wikipedia languages',
 )
 </script>
 
@@ -103,25 +103,25 @@ const buttonLabel = computed(() =>
   <CdxDialog
     v-model:open="open"
     class="language-filter__dialog"
-    title="Filter languages"
+    title="Filter Wikipedia languages"
     use-close-button
     :primary-action="{ label: 'Apply', actionType: 'progressive' }"
     @primary="apply"
   >
     <CdxField>
-      <template #label>Only include certain languages</template>
-      <template #help-text>All languages are included by default.</template>
+      <template #label>Only show citations from certain Wikipedias</template>
+      <template #help-text>Each language has its own Wikipedia. Citations from all of them are shown by default.</template>
       <CdxMultiselectLookup
         v-model:input-value="query"
         :input-chips="chips"
         :selected="draft"
         :menu-items="menuItems"
         :menu-config="{ visibleItemLimit: 6 }"
-        placeholder="Add a language"
+        placeholder="Add a Wikipedia, e.g. English"
         @update:input-chips="onChips"
         @update:selected="onDraftSelected"
       >
-        <template #no-results>No matching languages</template>
+        <template #no-results>No matching Wikipedias</template>
       </CdxMultiselectLookup>
     </CdxField>
   </CdxDialog>
