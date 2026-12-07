@@ -12,7 +12,7 @@
  * Name matches can't tell two people with the same name apart, so each row
  * records how it matched — the table shows it, and readers can flag mistakes.
  */
-import { actionApi, PRIORITY_LANGS, runPool, type Wiki } from './citations'
+import { actionApi, PRIORITY_LANGS, runPool, type CitedByInfo, type Wiki } from './citations'
 import type { AuthorWork, SourceAuthor } from './sources'
 import {
   formatName,
@@ -48,6 +48,14 @@ export interface AuthorRow {
   /** The author's name as the reference gives it, e.g. "Chang, K.". */
   citedAs: string
   basis: MatchBasis
+  /** Article views over the last year; `undefined` while loading, `null` when unavailable. */
+  views?: number | null
+  /** The edit that added the reference; `undefined` while loading, `null` when unknown. */
+  citedBy?: CitedByInfo | null
+  /** `cite_note-…` id of the reference in the article, once looked up. */
+  anchor?: string | null
+  viewsFailed?: boolean
+  citedByFailed?: boolean
 }
 
 /** Candidate articles read per wiki, from each kind of search. */

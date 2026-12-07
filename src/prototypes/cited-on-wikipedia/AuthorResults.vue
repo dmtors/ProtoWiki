@@ -10,17 +10,33 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   CdxButton,
   CdxField,
+  CdxIcon,
   CdxInfoChip,
   CdxMessage,
   CdxProgressBar,
   CdxSearchInput,
   CdxSelect,
   CdxTable,
+  CdxTooltip as vTooltip,
 } from '@wikimedia/codex'
 import { TableRowIdentifier } from '@wikimedia/codex'
+import { cdxIconCollapse, cdxIconExpand } from '@wikimedia/codex-icons'
 import type { MenuItemData, TableColumn, TableSort } from '@wikimedia/codex'
 
-import { fetchWikipedias, isRateLimited, MAJOR_LANGS, MAX_RESULTS, parseSourceInput, type Wiki, setBackground } from './citations'
+import {
+  createLimiter,
+  fetchAnnualViews,
+  fetchCitedBy,
+  fetchReferenceAnchor,
+  fetchWikipedias,
+  isRateLimited,
+  MAJOR_LANGS,
+  MAX_RESULTS,
+  parseSourceInput,
+  setBackground,
+  type Citation,
+  type Wiki,
+} from './citations'
 import { ARTICLES_PER_WIKI, findAuthorCitations, type AuthorRow, type MatchBasis } from './author'
 import { loadCachedResult, saveCachedResult } from './resultsCache'
 import {
@@ -36,6 +52,7 @@ import {
 import { useFlags, type FlagReason } from './flags'
 import FlagDialog from './FlagDialog.vue'
 import RowActions from './RowActions.vue'
+import { norm } from './templates'
 
 const props = defineProps<{
   /** The submitted source URL or ORCID iD. */
@@ -45,7 +62,7 @@ const props = defineProps<{
 /** Whether a search is running — the page marks the tab while it's hidden. */
 const emit = defineEmits<{ busy: [busy: boolean] }>()
 
-type Phase = 'idle' | 'identifying' | 'searching' | 'done' | 'error'
+type Phase = 'idle' | 'identifying' | 'searching' | 'enriching' | 'done' | 'error'
 const phase = ref<Phase>('idle')
 const errorMessage = ref<string | null>(null)
 /** Authors of the checked source — the picker's options. */
@@ -155,9 +172,9 @@ function searchTypedName() {
   void search()
 }
 
-// v2: stricter name matching, plain-text DOI citations, the source's own DOI.
+// v3: rows carry views and the edit that cited them.
 const cacheKey = (target: SourceAuthor) =>
-  `author:v2:${target.orcid ?? target.name.toLowerCase()}:${sourceWork.value?.doi.toLowerCase() ?? ''}`
+  `author:v3:${target.orcid ?? target.name.toLowerCase()}:${sourceWork.value?.doi.toLowerCase() ?? ''}`
 
 async function search(options: { refresh?: boolean } = {}) {
   const target = author.value
@@ -224,6 +241,8 @@ async function searchRemaining() {
 }
 
 async function searchWikis(target: SourceAuthor, wikis: Wiki[], signal: AbortSignal) {
+  const enrich = createLimiter(3)
+  const enriching: Promise<void>[] = []
   phase.value = 'searching'
   wikisTotal.value = wikis.length
   wikisSearched.value = 0
@@ -238,7 +257,11 @@ async function searchWikis(target: SourceAuthor, wikis: Wiki[], signal: AbortSig
       (found) => {
         const room = Math.max(MAX_RESULTS - rows.value.length, 0)
         if (found.length > room) truncated.value = true
-        rows.value.push(...found.slice(0, room))
+        const added = found.slice(0, room)
+        if (!added.length) return
+        rows.value.push(...added)
+        // Reactive proxies, so each row re-renders as its views and date arrive.
+        for (const row of rows.value.slice(-added.length)) enriching.push(enrich(() => enrichRow(row, signal)))
       },
       (ok, wiki) => {
         wikisSearched.value++
@@ -248,9 +271,12 @@ async function searchWikis(target: SourceAuthor, wikis: Wiki[], signal: AbortSig
       },
     )
     if (signal.aborted) return
+    phase.value = 'enriching'
+    await Promise.all(enriching)
+    if (signal.aborted) return
     phase.value = 'done'
     // Only complete, error-free searches are kept — a partial one would stick for a day.
-    if (!wikisFailed.value) {
+    if (!wikisFailed.value && rows.value.every((row) => !row.viewsFailed && !row.citedByFailed)) {
       saveCachedResult<CachedAuthor>(cacheKey(target), {
         works: works.value,
         rows: rows.value,
@@ -276,7 +302,66 @@ async function retryFailed() {
   await searchWikis(author.value!, wikis, abort.signal)
 }
 
-const busy = computed(() => phase.value === 'identifying' || phase.value === 'searching')
+// ---------- views, cited-on date, link to the reference ----------
+
+/** The row as the Reference tab's lookups expect it: the reference's link, or its DOI. */
+function asCitation(row: AuthorRow): Citation | null {
+  const doi = row.reference.doi ?? undefined
+  const url = row.reference.url ?? (doi ? `https://doi.org/${doi}` : null)
+  if (!url) return null
+  return { key: row.key, lang: row.lang, language: row.language, host: row.host, title: row.title, url, doi }
+}
+
+/** One views request per article, however many of the author's references it cites. */
+const viewsByArticle = new Map<string, Promise<number | null>>()
+
+/** Annual views of the citing article, and the edit that added the reference. */
+async function enrichRow(row: AuthorRow, signal: AbortSignal) {
+  const articleKey = `${row.host}:${row.title}`
+  if (!viewsByArticle.has(articleKey)) {
+    viewsByArticle.set(
+      articleKey,
+      fetchAnnualViews(row, signal).catch((err) => {
+        viewsByArticle.delete(articleKey)
+        throw err
+      }),
+    )
+  }
+  const citation = asCitation(row)
+  await Promise.all([
+    viewsByArticle
+      .get(articleKey)!
+      .then((views) => (row.views = views))
+      .catch(() => {
+        row.views = null
+        row.viewsFailed = !signal.aborted
+      }),
+    citation
+      ? fetchCitedBy(citation, signal)
+          .then((info) => (row.citedBy = info))
+          .catch(() => {
+            row.citedBy = null
+            row.citedByFailed = !signal.aborted
+          })
+      : Promise.resolve((row.citedBy = null)),
+  ])
+}
+
+/**
+ * Resolve the `cite_note-…` anchor on hover/focus, so the article link usually
+ * lands on the reference itself by the time it's clicked.
+ */
+const anchorRequested = new Set<string>()
+function prefetchAnchor(row: AuthorRow) {
+  const citation = asCitation(row)
+  if (!citation || typeof row.anchor === 'string' || anchorRequested.has(row.key)) return
+  anchorRequested.add(row.key)
+  fetchReferenceAnchor(citation, new AbortController().signal)
+    .then((anchor) => (row.anchor = anchor))
+    .catch(() => anchorRequested.delete(row.key))
+}
+
+const busy = computed(() => phase.value === 'identifying' || phase.value === 'searching' || phase.value === 'enriching')
 watch(busy, (value) => emit('busy', value), { immediate: true })
 
 const statusText = computed(() => {
@@ -288,6 +373,7 @@ const statusText = computed(() => {
       ? `Searched ${wikisSearched.value} of ${wikisTotal.value} more Wikipedias…`
       : `Searched ${wikisSearched.value} of the ${wikisTotal.value} largest Wikipedias…`
   }
+  if (phase.value === 'enriching') return 'Loading views and when each reference was added…'
   return ''
 })
 
@@ -311,7 +397,7 @@ const authorItems = computed<MenuItemData[]>(() =>
 )
 
 const plural = (count: number, noun: string) => `${noun}${count === 1 ? '' : 's'}`
-const referenceCount = computed(() => new Set(rows.value.map((row) => row.reference.doi ?? row.reference.url ?? row.reference.title)).size)
+const referenceCount = computed(() => groups.value.length)
 const articleCount = computed(() => new Set(rows.value.map((row) => `${row.lang}:${row.title}`)).size)
 
 // ---------- table ----------
@@ -326,49 +412,150 @@ const { flags, flag, unflag } = useFlags()
 const flagId = (row: AuthorRow) => `author:${author.value?.orcid ?? author.value?.name}:${row.key}`
 
 const columns: TableColumn[] = [
-  { id: 'citedAs', label: 'Author', allowSort: true, width: '8.5rem' },
   { id: 'reference', label: 'Reference', allowSort: true },
   { id: 'article', label: 'Wikipedia article', allowSort: true, width: '10rem' },
-  { id: 'basis', label: 'Matched by', allowSort: true, width: '7.5rem' },
+  { id: 'language', label: 'Language', allowSort: true, width: '7.5rem' },
+  { id: 'views', label: 'Annual views', textAlign: 'number', allowSort: true, width: '8rem' },
+  { id: 'citedOn', label: 'Cited on', allowSort: true, width: '8.5rem' },
   { id: 'actions', label: '', width: '3rem' },
 ]
 
-/** Strongest matches first. */
-const sort = ref<TableSort>({ basis: 'asc' })
+/** Most-read articles first — where the author's work reaches the most readers. */
+const sort = ref<TableSort>({ views: 'desc' })
 function onSort(next: TableSort) {
   const changed = Object.keys(next).find((column) => next[column] !== sort.value[column])
   sort.value = changed ? { [changed]: next[changed] } : next
 }
 
+/**
+ * One work, cited in one or more articles. Works and articles are many-to-many,
+ * so the table lists each work once and opens it to show where it's cited.
+ */
+interface WorkGroup {
+  key: string
+  rows: AuthorRow[]
+}
+
+/** The same work is the same DOI — or, without one, the same title. */
+const workKey = (row: AuthorRow) => row.reference.doi ?? `title:${norm(row.reference.title)}`
+
+const groups = computed<WorkGroup[]>(() => {
+  const byKey = new Map<string, AuthorRow[]>()
+  for (const row of rows.value) {
+    const key = workKey(row)
+    byKey.set(key, [...(byKey.get(key) ?? []), row])
+  }
+  return [...byKey].map(([key, members]) => ({ key, rows: members }))
+})
+
+/** Works currently showing the articles that cite them. */
+const expanded = ref(new Set<string>())
+function toggleGroup(key: string) {
+  const next = new Set(expanded.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expanded.value = next
+}
+
+/** A work's annual views: its articles' views added up, once each. Loading while any is. */
+function totalViews(members: AuthorRow[]): number | null | undefined {
+  const perArticle = new Map(members.map((row) => [`${row.host}:${row.title}`, row]))
+  let total: number | null = null
+  for (const row of perArticle.values()) {
+    if (row.views === undefined && !row.viewsFailed) return undefined
+    if (typeof row.views === 'number') total = (total ?? 0) + row.views
+  }
+  return total
+}
+
+/** The latest time the work was cited — as the Reference tab shows for a topic. */
+function latestCitation(members: AuthorRow[]): AuthorRow['citedBy'] {
+  if (members.some((row) => row.citedBy === undefined && !row.citedByFailed)) return undefined
+  const known = members.map((row) => row.citedBy).filter((cited): cited is NonNullable<typeof cited> => Boolean(cited))
+  return known.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))[0] ?? null
+}
+
+/** Most-viewed first, unknowns last. */
+const byViews = (a: AuthorRow, b: AuthorRow) => (b.views ?? -1) - (a.views ?? -1)
+
 const tableData = computed(() => {
-  const data = rows.value.map((row) => ({
-    [TableRowIdentifier]: row.key,
-    citedAs: row.citedAs,
-    reference: row.reference.title,
-    article: row.title,
-    basis: BASIS[row.basis],
-    row,
-    flag: flags.value[flagId(row)] ?? null,
-  }))
+  const items = groups.value.map((group) => {
+    const lead = group.rows.length === 1 ? group.rows[0] : [...group.rows].sort(byViews)[0]
+    const languages = new Set(group.rows.map((row) => row.language))
+    // Name-only matches say so, with how the reference names the author.
+    const nameMatch = group.rows.find((row) => row.basis !== 'orcid') ?? null
+    const flagged = group.rows.filter((row) => flags.value[flagId(row)]).length
+    return {
+      [TableRowIdentifier]: `work:${group.key}`,
+      kind: group.rows.length === 1 ? ('single' as const) : ('group' as const),
+      groupKey: group.key,
+      count: group.rows.length,
+      reference: lead.reference.title,
+      article: group.rows.length === 1 ? lead.title : `${group.rows.length} articles`,
+      language: languages.size === 1 ? lead.language : `${languages.size} languages`,
+      views: totalViews(group.rows),
+      citedOn: latestCitation(group.rows),
+      nameMatch,
+      basis: nameMatch ? BASIS[nameMatch.basis] : BASIS.orcid,
+      flagged,
+      row: lead,
+      members: group.rows,
+      flag: group.rows.length === 1 ? flags.value[flagId(lead)] ?? null : null,
+    }
+  })
+
   const [column, order] = Object.entries(sort.value)[0] ?? []
   if (column && order && order !== 'none') {
     const direction = order === 'asc' ? 1 : -1
-    data.sort((a, b) => {
-      const result =
-        column === 'basis'
-          ? a.basis.rank - b.basis.rank
-          : String(a[column as 'citedAs']).localeCompare(String(b[column as 'citedAs']))
-      return result * direction
+    // Numbers and dates sort with unknowns last, whichever direction.
+    const numeric = (item: (typeof items)[number]) =>
+      column === 'views' ? item.views ?? null : column === 'citedOn' && item.citedOn ? Date.parse(item.citedOn.timestamp) : null
+    items.sort((a, b) => {
+      if (column === 'views' || column === 'citedOn') {
+        const [x, y] = [numeric(a), numeric(b)]
+        if (x === null || y === null) return x === y ? 0 : x === null ? 1 : -1
+        return (x - y) * direction
+      }
+      return String(a[column as 'reference']).localeCompare(String(b[column as 'reference'])) * direction
     })
   }
-  return data
+
+  // An open work is followed by the articles citing it, most-read first.
+  return items.flatMap((item) => {
+    if (item.kind !== 'group' || !expanded.value.has(item.groupKey)) return [item]
+    const children = [...item.members].sort(byViews).map((row) => ({
+      ...item,
+      [TableRowIdentifier]: `cite:${row.key}`,
+      kind: 'child' as const,
+      article: row.title,
+      language: row.language,
+      views: row.views,
+      citedOn: row.citedBy,
+      row,
+      flag: flags.value[flagId(row)] ?? null,
+    }))
+    return [item, ...children]
+  })
 })
 
-const articleHref = (row: AuthorRow) => `https://${row.host}/wiki/${encodeURIComponent(row.title.replace(/ /g, '_'))}`
+const articleHref = (row: AuthorRow) => {
+  const base = `https://${row.host}/wiki/${encodeURIComponent(row.title.replace(/ /g, '_'))}`
+  return row.anchor ? `${base}#${row.anchor}` : base
+}
+
+/** "2025-05-30" — year first, so it reads in sort order. UTC, as page histories are. */
+const citedOnDate = (iso: string) => new Date(iso).toISOString().slice(0, 10)
+const diffHref = (host: string, revid: number) => `https://${host}/w/index.php?diff=${revid}`
+function userHref(host: string, user: string): string {
+  // IP editors have no user page — link their contributions instead.
+  const isIp = /^[\d.]+$|:/.test(user)
+  const page = isIp ? `Special:Contributions/${user}` : `User:${user}`
+  return `https://${host}/wiki/${encodeURIComponent(page.replace(/ /g, '_'))}`
+}
 const referenceHref = (row: AuthorRow) =>
   row.reference.url ?? (row.reference.doi ? `https://doi.org/${row.reference.doi}` : null)
 
-const flaggedCount = computed(() => tableData.value.filter((item) => item.flag).length)
+const flaggedCount = computed(() => rows.value.filter((row) => flags.value[flagId(row)]).length)
 /** Rows tied to the author by name alone — they may be someone else with the same name. */
 const nameOnlyCount = computed(() => rows.value.filter((row) => row.basis !== 'orcid').length)
 
@@ -510,31 +697,94 @@ watch(
         @update:sort="onSort"
       >
         <template #item-reference="{ row }">
-          <a v-if="referenceHref(row.row)" :href="referenceHref(row.row)!" target="_blank" rel="noopener">
-            {{ row.reference }}
-          </a>
-          <template v-else>{{ row.reference }}</template>
-          <div v-if="row.row.reference.publisher || row.row.reference.date" class="author__subtle">
-            {{ [row.row.reference.publisher, row.row.reference.date].filter(Boolean).join(' · ') }}
-          </div>
+          <!-- An open work's articles leave the work's cell empty; the work is just above. -->
+          <template v-if="row.kind !== 'child'">
+            <div class="author__work" :class="{ 'author__work--single': row.kind === 'single' }">
+              <CdxButton
+                v-if="row.kind === 'group'"
+                weight="quiet"
+                size="small"
+                class="author__toggle"
+                :aria-expanded="expanded.has(row.groupKey)"
+                :aria-label="`${expanded.has(row.groupKey) ? 'Hide' : 'Show'} the ${row.count} articles citing ${row.reference}`"
+                @click="toggleGroup(row.groupKey)"
+              >
+                <CdxIcon :icon="expanded.has(row.groupKey) ? cdxIconCollapse : cdxIconExpand" size="small" />
+              </CdxButton>
+              <div>
+                <a v-if="referenceHref(row.row)" :href="referenceHref(row.row)!" target="_blank" rel="noopener">
+                  {{ row.reference }}
+                </a>
+                <template v-else>{{ row.reference }}</template>
+                <div v-if="row.row.reference.publisher || row.row.reference.date" class="author__subtle">
+                  {{ [row.row.reference.publisher, row.row.reference.date].filter(Boolean).join(' · ') }}
+                </div>
+                <!-- Only matches that rest on the name say how they matched: those are the ones to check. -->
+                <div v-if="row.nameMatch || row.flagged" class="author__chips">
+                  <CdxInfoChip v-if="row.nameMatch" v-tooltip="row.basis.hint" :status="row.basis.status">
+                    {{ row.basis.label }}: cited as {{ row.nameMatch.citedAs }}
+                  </CdxInfoChip>
+                  <CdxInfoChip v-if="row.flagged" status="warning">
+                    {{ row.kind === 'group' ? `${row.flagged} flagged` : 'Flagged' }}
+                  </CdxInfoChip>
+                </div>
+              </div>
+            </div>
+          </template>
+          <span v-else />
         </template>
 
         <template #item-article="{ row }">
-          <a :href="articleHref(row.row)" target="_blank" rel="noopener">{{ row.article }}</a>
-          <div class="author__subtle">{{ row.row.language }}</div>
+          <button
+            v-if="row.kind === 'group'"
+            type="button"
+            class="author__count"
+            :aria-expanded="expanded.has(row.groupKey)"
+            @click="toggleGroup(row.groupKey)"
+          >
+            {{ row.article }}
+          </button>
+          <a
+            v-else
+            :href="articleHref(row.row)"
+            target="_blank"
+            rel="noopener"
+            @pointerenter="prefetchAnchor(row.row)"
+            @focus="prefetchAnchor(row.row)"
+          >
+            {{ row.article }}
+          </a>
         </template>
 
-        <template #item-basis="{ row }">
-          <div class="author__chips">
-            <CdxInfoChip :status="row.basis.status" :title="row.basis.hint">{{ row.basis.label }}</CdxInfoChip>
-            <CdxInfoChip v-if="row.flag" status="warning" :title="row.flag.reasonLabel">Flagged</CdxInfoChip>
-          </div>
+        <template #item-views="{ row }">
+          <span v-if="row.views === undefined" class="author__subtle">Loading…</span>
+          <span v-else-if="row.kind !== 'group' && row.row.viewsFailed" class="author__subtle">Couldn't load</span>
+          <span v-else-if="row.views === null" class="author__subtle">—</span>
+          <template v-else>{{ row.views.toLocaleString('en') }}</template>
+        </template>
+
+        <template #item-citedOn="{ row }">
+          <span v-if="row.citedOn === undefined" class="author__subtle">Loading…</span>
+          <span v-else-if="row.kind !== 'group' && row.row.citedByFailed" class="author__subtle">Couldn't load</span>
+          <span v-else-if="row.citedOn === null" class="author__subtle">Unknown</span>
+          <!-- "2025-05-30 by Alice": the date links to the edit, the name to the editor. -->
+          <span v-else>
+            <a :href="diffHref(row.row.host, row.citedOn.revid)" target="_blank" rel="noopener">{{
+              citedOnDate(row.citedOn.timestamp)
+            }}</a>
+            <span class="author__subtle">
+              by
+              <a :href="userHref(row.row.host, row.citedOn.user)" target="_blank" rel="noopener">{{ row.citedOn.user }}</a>
+            </span>
+          </span>
         </template>
 
         <template #item-actions="{ row }">
+          <!-- Flags are per article citing the work: open a work to flag one. -->
           <RowActions
+            v-if="row.kind !== 'group'"
             :flagged="Boolean(row.flag)"
-            :label="row.reference"
+            :label="`${row.reference}, on ${row.article}`"
             @flag="startFlag(row.row)"
             @unflag="unflag(flagId(row.row))"
           />
@@ -646,6 +896,36 @@ watch(
 }
 
 /* Figure caption text style — all four tokens. */
+.author__work {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--spacing-25);
+}
+
+/* Works cited once line up with the titles of works that open. */
+.author__work--single {
+  padding-inline-start: calc(var(--min-size-interactive-pointer--small, 24px) + var(--spacing-25));
+}
+
+.author__toggle {
+  flex-shrink: 0;
+}
+
+/* "3 articles" opens the work, like the toggle beside its title. */
+.author__count {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-progressive);
+  font: inherit;
+  cursor: pointer;
+}
+
+.author__count:hover {
+  color: var(--color-progressive--hover);
+  text-decoration: underline;
+}
+
 .author__subtle {
   font-family: var(--font-family-base);
   font-size: var(--font-size-small);
@@ -659,6 +939,7 @@ watch(
   flex-direction: column;
   align-items: flex-start;
   gap: var(--spacing-25);
+  margin-top: var(--spacing-25);
 }
 
 .author__note {

@@ -224,6 +224,11 @@ export interface SourceQuery {
    * alike. Set by the caller when there's a DOI and "Exact URL only" is off.
    */
   byDoi?: boolean
+  /**
+   * The DOI came from looking the URL up (Citoid), not from the URL itself —
+   * so a DOI search wouldn't find links to this URL; search both and merge.
+   */
+  doiLookedUp?: boolean
 }
 
 /** Trailing path segments publishers add after the DOI itself. */
@@ -461,7 +466,15 @@ async function searchWiki(
   source: SourceQuery,
   signal: AbortSignal,
 ): Promise<{ hits: Citation[]; total: number }> {
-  if (source.byDoi && source.doi) return searchWikiByDoi(wiki, source.doi, signal)
+  if (source.byDoi && source.doi) {
+    if (!source.doiLookedUp) return searchWikiByDoi(wiki, source.doi, signal)
+    // The URL doesn't contain the DOI: articles may link the URL itself, or
+    // cite the work by DOI. The URL's rows win where an article has both.
+    const [byDoi, byUrl] = await Promise.all([searchWikiByDoi(wiki, source.doi, signal), searchWikiByUrl(wiki, source, signal)])
+    const urlTitles = new Set(byUrl.map((hit) => hit.title))
+    const extra = byDoi.hits.filter((hit) => !urlTitles.has(hit.title))
+    return { hits: [...byUrl, ...extra], total: byUrl.length + Math.max(byDoi.total - (byDoi.hits.length - extra.length), 0) }
+  }
   const hits = await searchWikiByUrl(wiki, source, signal)
   return { hits, total: hits.length }
 }

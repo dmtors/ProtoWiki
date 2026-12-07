@@ -7,14 +7,14 @@ import {
   CdxIcon,
   CdxMessage,
   CdxProgressBar,
-  CdxSearchInput,
+  CdxLookup,
   CdxTab,
   CdxTable,
   CdxTabs,
   CdxToggleSwitch,
 } from '@wikimedia/codex'
 import { TableRowIdentifier } from '@wikimedia/codex'
-import type { TableColumn, TableSort } from '@wikimedia/codex'
+import type { MenuItemData, TableColumn, TableSort } from '@wikimedia/codex'
 import {
   cdxIconChart,
   cdxIconCollapse,
@@ -51,7 +51,8 @@ import SummaryBadge from './SummaryBadge.vue'
 import type { CitationSummary } from './summary'
 import AuthorResults from './AuthorResults.vue'
 import PublisherResults from './PublisherResults.vue'
-import { parseOrcid } from './sources'
+import { parseOrcid, sourceMetadata } from './sources'
+import { searchWikidata, type WikidataMatch } from './wikidata'
 
 definePage({
   meta: {
@@ -79,16 +80,90 @@ const TABS: Tab[] = ['reference', 'publisher', 'author']
 const activeTab = ref<Tab>('reference')
 
 function submit() {
-  const value = input.value.trim()
+  // The field shows a picked suggestion's name; check what it stands for.
+  const typed = input.value.trim()
+  const value = picked.value && typed === picked.value.label ? picked.value.value : typed
   if (parseOrcid(value)) {
     activeTab.value = 'author'
   } else if (!parseSourceInput(value)) {
-    inputError.value =
-      'Enter a valid URL or ORCID iD, for example https://www.nature.com/articles/nature14539'
+    inputError.value = suggestions.value.length
+      ? 'Pick an author or publisher from the suggestions, or enter a URL, DOI or ORCID iD.'
+      : 'Enter a URL, DOI or ORCID iD, or type a name and pick an author or publisher from the suggestions.'
     return
   }
   inputError.value = null
+  suggestions.value = []
   submitted.value = value
+}
+
+// ---------- name search (Wikidata) ----------
+
+/** Authors (with an ORCID iD) and publishers (with a website) matching a typed name. */
+const suggestions = ref<WikidataMatch[]>([])
+const selectedSuggestion = ref<string | null>(null)
+/** The suggestion last picked — its name stays in the field, so Check reruns it. */
+const picked = ref<WikidataMatch | null>(null)
+let suggestAbort: AbortController | null = null
+let suggestTimer: ReturnType<typeof setTimeout> | undefined
+
+/** Only names get suggestions — a URL, DOI or ORCID iD is checked as it is. */
+const looksLikeName = (value: string) =>
+  value.trim().length >= 3 && !/[/:.]|^\d{4}-|^10\./.test(value.trim())
+
+function onType(value: string) {
+  input.value = value
+  if (picked.value && value === picked.value.label) return
+  picked.value = null
+  inputError.value = null
+  selectedSuggestion.value = null
+  clearTimeout(suggestTimer)
+  suggestAbort?.abort()
+  if (!looksLikeName(value)) {
+    suggestions.value = []
+    return
+  }
+  suggestTimer = setTimeout(() => {
+    suggestAbort = new AbortController()
+    const { signal } = suggestAbort
+    searchWikidata(value, signal)
+      .then((found) => {
+        if (!signal.aborted) suggestions.value = found
+      })
+      .catch(() => {
+        if (!signal.aborted) suggestions.value = []
+      })
+  }, 300)
+}
+
+const suggestionItems = computed<MenuItemData[]>(() =>
+  suggestions.value.map((match) => ({
+    value: match.id,
+    label: match.label,
+    description: [match.kind === 'author' ? 'Author' : 'Publisher', match.detail, match.description]
+      .filter(Boolean)
+      .join(' · '),
+  })),
+)
+
+/**
+ * Enter checks what's typed — unless it picked a highlighted suggestion,
+ * which checks that instead (the lookup handles it first).
+ */
+function onEnter() {
+  setTimeout(() => {
+    if (!selectedSuggestion.value) submit()
+  })
+}
+
+/** Picking a suggestion checks it straight away, on the tab it's for. */
+function onPick(id: string | null) {
+  selectedSuggestion.value = id
+  const match = suggestions.value.find((item) => item.id === id)
+  if (!match) return
+  picked.value = match
+  input.value = match.label
+  activeTab.value = match.kind === 'author' ? 'author' : 'publisher'
+  submit()
 }
 
 const publisherBusy = ref(false)
@@ -124,8 +199,28 @@ const exactUrlOnly = ref(false)
 /** Whether the results on screen came from a DOI match. */
 const checkedByDoi = ref(false)
 
-/** DOI in the URL being typed, if any — the toggle only matters when there is one. */
-const inputDoi = computed(() => parseSourceInput(input.value)?.doi ?? null)
+/**
+ * The DOI of the URL on screen when it doesn't contain one, from looking the
+ * URL up (Citoid) — e.g. a publisher's chapter page whose DOI only shows on it.
+ */
+const lookedUpDoi = ref<{ source: string; doi: string } | null>(null)
+
+/** DOI of the URL being typed (in it, or looked up) — the toggle only matters when there is one. */
+const inputDoi = computed(
+  () => parseSourceInput(input.value)?.doi ?? (lookedUpDoi.value?.source === input.value ? lookedUpDoi.value.doi : null),
+)
+
+/** How long the Reference tab waits for a URL's DOI before searching the URL alone. */
+const DOI_LOOKUP_TIMEOUT_MS = 6000
+
+/** The DOI behind a URL that doesn't contain one; shared with the other tabs' lookup. */
+async function lookUpDoi(url: string, signal: AbortSignal): Promise<string | null> {
+  const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), DOI_LOOKUP_TIMEOUT_MS))
+  const doi = await Promise.race([sourceMetadata(url, null).then((m) => m.doi).catch(() => null), timeout])
+  if (signal.aborted) return null
+  if (doi) lookedUpDoi.value = { source: url, doi }
+  return doi
+}
 
 // Flipping the toggle re-runs the check for the URL on screen.
 watch(exactUrlOnly, () => {
@@ -218,9 +313,6 @@ async function check(options: { refresh?: boolean } = {}) {
   const source = parseSourceInput(submitted.value)
   if (!source) return
   checkedSource.value = submitted.value
-  // Match the work by its DOI unless "Exact URL only" is on.
-  source.byDoi = Boolean(source.doi) && !exactUrlOnly.value
-  checkedByDoi.value = source.byDoi
 
   abort?.abort()
   abort = new AbortController()
@@ -240,8 +332,23 @@ async function check(options: { refresh?: boolean } = {}) {
   expanded.value = new Set()
   languageFilter.value = []
 
+  // No DOI in the URL? Its page may name one: look it up, so citations of the
+  // same work by DOI are found too (the URL's own links still are).
+  if (!source.doi && !source.domainOnly) {
+    phase.value = 'searching'
+    const doi = await lookUpDoi(submitted.value.trim(), signal)
+    if (signal.aborted) return
+    if (doi) {
+      source.doi = doi
+      source.doiLookedUp = true
+    }
+  }
+  // Match the work by its DOI unless "Exact URL only" is on.
+  source.byDoi = Boolean(source.doi) && !exactUrlOnly.value
+  checkedByDoi.value = source.byDoi
+
   const cacheKey = source.byDoi
-    ? `doi:${source.doi!.toLowerCase()}`
+    ? `doi:${source.doiLookedUp ? `${source.normalized}+` : ''}${source.doi!.toLowerCase()}`
     : `${source.domainOnly ? 'domain:' : ''}${source.normalized}`
   checkedQuery = { source, cacheKey }
   const cached = options.refresh ? null : loadCachedCheck(cacheKey)
@@ -659,19 +766,27 @@ const statusText = computed(() => {
 </script>
 
 <template>
-  <PlainWrapper heading="Cited on Wikipedia">
+  <PlainWrapper heading="Cited on Wikipedia" class="cited">
     <p>Use this tool to check how a reference has been used on Wikipedia.</p>
 
     <CdxField :status="inputError ? 'error' : 'default'" :messages="{ error: inputError ?? '' }">
-      <template #label>Insert source URL or ORCID iD</template>
-      <CdxSearchInput
-        v-model="input"
-        :start-icon="cdxIconLink"
-        use-button
-        button-label="Check"
-        placeholder="https://www.example.com/article"
-        @submit-click="submit()"
-      />
+      <template #label>Source URL, DOI, ORCID iD, or a name</template>
+      <template #description>Type an author's or publisher's name to pick them from Wikidata.</template>
+      <div class="cited__search" @keydown.enter="onEnter">
+        <CdxLookup
+          :selected="selectedSuggestion"
+          :input-value="input"
+          :menu-items="suggestionItems"
+          :menu-config="{ visibleItemLimit: 6 }"
+          :start-icon="cdxIconLink"
+          class="cited__search-input"
+          placeholder="https://www.example.com/article"
+          aria-label="Source URL, DOI, ORCID iD, or a name"
+          @update:input-value="onType"
+          @update:selected="onPick"
+        />
+        <CdxButton class="cited__search-button" @click="submit()">Check</CdxButton>
+      </div>
     </CdxField>
 
     <!-- Only meaningful when the URL carries a DOI: then other links to the same work count too. -->
@@ -852,6 +967,32 @@ const statusText = computed(() => {
 
 <style scoped>
 /* Same 16px stacking as CdxField gives the field above it. */
+/* Wider than PlainWrapper's 45rem reading column: the results tables need the room. */
+.cited {
+  max-width: 72rem;
+}
+
+.cited__search {
+  display: flex;
+}
+
+.cited__search-input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Joined to the field, like CdxSearchInput's button. */
+.cited__search-input :deep(.cdx-text-input__input) {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.cited__search-button {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  margin-inline-start: -1px;
+}
+
 .cited__match {
   margin-top: var(--spacing-100);
 }
