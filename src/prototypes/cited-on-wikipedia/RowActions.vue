@@ -23,13 +23,23 @@ function onToggle(pressed: boolean) {
 </script>
 
 <template>
-  <CdxToggleButton
-    v-tooltip="tip"
-    :model-value="flagged"
-    :aria-label="`${tip}: ${label}`"
-    quiet
-    @update:model-value="onToggle"
-  >
-    <CdxIcon :icon="cdxIconFlag" />
-  </CdxToggleButton>
+  <!-- Its own wrapper: Codex's tooltip adds an element beside the button, which
+       must not land among the table cell's other content. -->
+  <span class="row-actions">
+    <CdxToggleButton
+      v-tooltip="tip"
+      :model-value="flagged"
+      :aria-label="`${tip}: ${label}`"
+      quiet
+      @update:model-value="onToggle"
+    >
+      <CdxIcon :icon="cdxIconFlag" />
+    </CdxToggleButton>
+  </span>
 </template>
+
+<style scoped>
+.row-actions {
+  display: inline-block;
+}
+</style>

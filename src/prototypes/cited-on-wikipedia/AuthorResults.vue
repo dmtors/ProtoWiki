@@ -24,9 +24,9 @@ import { cdxIconCollapse, cdxIconExpand } from '@wikimedia/codex-icons'
 import type { MenuItemData, TableColumn, TableSort } from '@wikimedia/codex'
 
 import {
-  createLimiter,
   fetchAnnualViews,
   fetchCitedBy,
+  fetchCitedByAll,
   fetchReferenceAnchor,
   fetchWikipedias,
   isRateLimited,
@@ -35,6 +35,7 @@ import {
   parseSourceInput,
   setBackground,
   type Citation,
+  type CitedByInfo,
   type Wiki,
 } from './citations'
 import { ARTICLES_PER_WIKI, findAuthorCitations, type AuthorRow, type MatchBasis } from './author'
@@ -52,7 +53,11 @@ import {
 import { useFlags, type FlagReason } from './flags'
 import FlagDialog from './FlagDialog.vue'
 import RowActions from './RowActions.vue'
+import PendingCell from './PendingCell.vue'
 import { norm } from './templates'
+import { detailsProgress, enrichRows } from './enrich'
+import type { CitationSummary } from './summary'
+import ShareSummaryDialog from './ShareSummaryDialog.vue'
 
 const props = defineProps<{
   /** The submitted source URL or ORCID iD. */
@@ -62,7 +67,7 @@ const props = defineProps<{
 /** Whether a search is running — the page marks the tab while it's hidden. */
 const emit = defineEmits<{ busy: [busy: boolean] }>()
 
-type Phase = 'idle' | 'identifying' | 'searching' | 'enriching' | 'done' | 'error'
+type Phase = 'idle' | 'identifying' | 'searching' | 'done' | 'error'
 const phase = ref<Phase>('idle')
 const errorMessage = ref<string | null>(null)
 /** Authors of the checked source — the picker's options. */
@@ -241,8 +246,6 @@ async function searchRemaining() {
 }
 
 async function searchWikis(target: SourceAuthor, wikis: Wiki[], signal: AbortSignal) {
-  const enrich = createLimiter(3)
-  const enriching: Promise<void>[] = []
   phase.value = 'searching'
   wikisTotal.value = wikis.length
   wikisSearched.value = 0
@@ -260,8 +263,6 @@ async function searchWikis(target: SourceAuthor, wikis: Wiki[], signal: AbortSig
         const added = found.slice(0, room)
         if (!added.length) return
         rows.value.push(...added)
-        // Reactive proxies, so each row re-renders as its views and date arrive.
-        for (const row of rows.value.slice(-added.length)) enriching.push(enrich(() => enrichRow(row, signal)))
       },
       (ok, wiki) => {
         wikisSearched.value++
@@ -271,10 +272,10 @@ async function searchWikis(target: SourceAuthor, wikis: Wiki[], signal: AbortSig
       },
     )
     if (signal.aborted) return
-    phase.value = 'enriching'
-    await Promise.all(enriching)
-    if (signal.aborted) return
+    // Results are complete; views and dates fill in their cells without holding the table back.
     phase.value = 'done'
+    await loadDetails(signal)
+    if (signal.aborted) return
     // Only complete, error-free searches are kept — a partial one would stick for a day.
     if (!wikisFailed.value && rows.value.every((row) => !row.viewsFailed && !row.citedByFailed)) {
       saveCachedResult<CachedAuthor>(cacheKey(target), {
@@ -315,8 +316,8 @@ function asCitation(row: AuthorRow): Citation | null {
 /** One views request per article, however many of the author's references it cites. */
 const viewsByArticle = new Map<string, Promise<number | null>>()
 
-/** Annual views of the citing article, and the edit that added the reference. */
-async function enrichRow(row: AuthorRow, signal: AbortSignal) {
+/** Annual views of the citing article — one request per article, however many references it has. */
+function articleViews(row: AuthorRow, signal: AbortSignal): Promise<number | null> {
   const articleKey = `${row.host}:${row.title}`
   if (!viewsByArticle.has(articleKey)) {
     viewsByArticle.set(
@@ -327,25 +328,35 @@ async function enrichRow(row: AuthorRow, signal: AbortSignal) {
       }),
     )
   }
-  const citation = asCitation(row)
-  await Promise.all([
-    viewsByArticle
-      .get(articleKey)!
-      .then((views) => (row.views = views))
-      .catch(() => {
-        row.views = null
-        row.viewsFailed = !signal.aborted
-      }),
-    citation
-      ? fetchCitedBy(citation, signal)
-          .then((info) => (row.citedBy = info))
-          .catch(() => {
-            row.citedBy = null
-            row.citedByFailed = !signal.aborted
-          })
-      : Promise.resolve((row.citedBy = null)),
-  ])
+  return viewsByArticle.get(articleKey)!
 }
+
+/**
+ * The edit that added the reference: found by its link or DOI — or, for a
+ * reference with neither (a book, say), by its title.
+ */
+function referenceCitedBy(row: AuthorRow, signal: AbortSignal): Promise<CitedByInfo | null> {
+  const citation = asCitation(row)
+  return citation ? fetchCitedBy(citation, signal) : fetchCitedByAll(row.host, row.title, [row.reference.title], signal)
+}
+
+/** Views and dates for every row still missing them — most-read articles first, as the table sorts. */
+const loadingDetails = ref(false)
+async function loadDetails(signal: AbortSignal) {
+  loadingDetails.value = true
+  try {
+    await enrichRows(rows.value, { views: articleViews, citedBy: referenceCitedBy }, signal)
+  } finally {
+    if (!signal.aborted) loadingDetails.value = false
+  }
+}
+const detailsText = computed(() => detailsProgress(rows.value, 'citations'))
+/** While Wikipedia holds requests back, say so — otherwise the counts seem stuck. */
+const detailsStatus = computed(() =>
+  rateLimited.value
+    ? `${detailsText.value.replace(/…$/, '')}. Wikipedia is limiting how fast this page can load, so this is slower for a moment…`
+    : detailsText.value,
+)
 
 /**
  * Resolve the `cite_note-…` anchor on hover/focus, so the article link usually
@@ -361,7 +372,7 @@ function prefetchAnchor(row: AuthorRow) {
     .catch(() => anchorRequested.delete(row.key))
 }
 
-const busy = computed(() => phase.value === 'identifying' || phase.value === 'searching' || phase.value === 'enriching')
+const busy = computed(() => phase.value === 'identifying' || phase.value === 'searching')
 watch(busy, (value) => emit('busy', value), { immediate: true })
 
 const statusText = computed(() => {
@@ -373,7 +384,6 @@ const statusText = computed(() => {
       ? `Searched ${wikisSearched.value} of ${wikisTotal.value} more Wikipedias…`
       : `Searched ${wikisSearched.value} of the ${wikisTotal.value} largest Wikipedias…`
   }
-  if (phase.value === 'enriching') return 'Loading views and when each reference was added…'
   return ''
 })
 
@@ -407,6 +417,8 @@ const BASIS: Record<MatchBasis, { label: string; status: 'success' | 'notice' | 
   name: { label: 'Same name', status: 'notice', rank: 1, hint: 'The reference credits someone with the same name. It may be a different person.' },
   initials: { label: 'Same initials', status: 'warning', rank: 2, hint: 'The reference credits someone with the same family name and initial. It may be a different person.' },
 }
+
+const UNKNOWN_HINT = "Couldn't find the edit that added it: the reference may be built by a template."
 
 const { flags, flag, unflag } = useFlags()
 const flagId = (row: AuthorRow) => `author:${author.value?.orcid ?? author.value?.name}:${row.key}`
@@ -555,6 +567,28 @@ function userHref(host: string, user: string): string {
 const referenceHref = (row: AuthorRow) =>
   row.reference.url ?? (row.reference.doi ? `https://doi.org/${row.reference.doi}` : null)
 
+// ---------- share ----------
+
+const shareOpen = ref(false)
+/** Annual views of the citing articles, each counted once. */
+const allViews = computed(() => {
+  const perArticle = new Map(rows.value.map((row) => [`${row.host}:${row.title}`, row.views]))
+  return [...perArticle.values()].reduce<number>((sum, views) => sum + (views ?? 0), 0)
+})
+/** What the Share summary badge reports: citations, their languages, and their articles' views. */
+const summary = computed<CitationSummary | null>(() =>
+  rows.value.length && author.value
+    ? {
+        kind: 'author',
+        source: author.value.orcid ? `https://orcid.org/${author.value.orcid}` : props.source,
+        name: author.value.name,
+        citations: rows.value.length,
+        languages: new Set(rows.value.map((row) => row.lang)).size,
+        visits: allViews.value || null,
+      }
+    : null,
+)
+
 const flaggedCount = computed(() => rows.value.filter((row) => flags.value[flagId(row)]).length)
 /** Rows tied to the author by name alone — they may be someone else with the same name. */
 const nameOnlyCount = computed(() => rows.value.filter((row) => row.basis !== 'orcid').length)
@@ -688,6 +722,12 @@ watch(
         Flag any that look wrong.
       </CdxMessage>
 
+      <!-- Views and dates arrive after the search: a moving bar, so it never looks frozen. -->
+      <div v-if="loadingDetails && detailsText" class="author__status author__details" role="status">
+        <CdxProgressBar inline :aria-label="detailsStatus" />
+        <small>{{ detailsStatus }}</small>
+      </div>
+
       <CdxTable
         class="author__table"
         :caption="`${referenceCount} ${plural(referenceCount, 'reference')} by ${author?.name}, cited in ${articleCount} Wikipedia ${plural(articleCount, 'article')}`"
@@ -696,6 +736,12 @@ watch(
         :sort="sort"
         @update:sort="onSort"
       >
+        <template #header>
+          <CdxButton action="progressive" weight="primary" :disabled="busy" @click="shareOpen = true">
+            Share summary
+          </CdxButton>
+        </template>
+
         <template #item-reference="{ row }">
           <!-- An open work's articles leave the work's cell empty; the work is just above. -->
           <template v-if="row.kind !== 'child'">
@@ -721,9 +767,11 @@ watch(
                 </div>
                 <!-- Only matches that rest on the name say how they matched: those are the ones to check. -->
                 <div v-if="row.nameMatch || row.flagged" class="author__chips">
-                  <CdxInfoChip v-if="row.nameMatch" v-tooltip="row.basis.hint" :status="row.basis.status">
-                    {{ row.basis.label }}: cited as {{ row.nameMatch.citedAs }}
-                  </CdxInfoChip>
+                  <span v-if="row.nameMatch" class="author__tip">
+                    <CdxInfoChip v-tooltip="row.basis.hint" :status="row.basis.status">
+                      {{ row.basis.label }}: cited as {{ row.nameMatch.citedAs }}
+                    </CdxInfoChip>
+                  </span>
                   <CdxInfoChip v-if="row.flagged" status="warning">
                     {{ row.kind === 'group' ? `${row.flagged} flagged` : 'Flagged' }}
                   </CdxInfoChip>
@@ -757,16 +805,19 @@ watch(
         </template>
 
         <template #item-views="{ row }">
-          <span v-if="row.views === undefined" class="author__subtle">Loading…</span>
+          <PendingCell v-if="row.views === undefined" label="Loading views" />
           <span v-else-if="row.kind !== 'group' && row.row.viewsFailed" class="author__subtle">Couldn't load</span>
           <span v-else-if="row.views === null" class="author__subtle">—</span>
           <template v-else>{{ row.views.toLocaleString('en') }}</template>
         </template>
 
         <template #item-citedOn="{ row }">
-          <span v-if="row.citedOn === undefined" class="author__subtle">Loading…</span>
+          <PendingCell v-if="row.citedOn === undefined" label="Loading when it was cited" />
           <span v-else-if="row.kind !== 'group' && row.row.citedByFailed" class="author__subtle">Couldn't load</span>
-          <span v-else-if="row.citedOn === null" class="author__subtle">Unknown</span>
+          <!-- Tooltips live in a wrapper of their own: Codex adds the tooltip beside the element. -->
+          <span v-else-if="row.citedOn === null" class="author__tip">
+            <span v-tooltip="UNKNOWN_HINT" class="author__subtle">Unknown</span>
+          </span>
           <!-- "2025-05-30 by Alice": the date links to the edit, the name to the editor. -->
           <span v-else>
             <a :href="diffHref(row.row.host, row.citedOn.revid)" target="_blank" rel="noopener">{{
@@ -817,6 +868,8 @@ watch(
       {{ wikisFailed }} of {{ wikisTotal }} Wikipedias didn't answer (Wikipedia was busy), so some references may be missing.
       <CdxButton weight="quiet" action="progressive" size="small" @click="retryFailed">Try them again</CdxButton>
     </CdxMessage>
+
+    <ShareSummaryDialog v-if="summary" v-model:open="shareOpen" :summary="summary" />
 
     <FlagDialog
       v-model:open="flagOpen"
@@ -874,6 +927,10 @@ watch(
   gap: var(--spacing-50);
 }
 
+.author__status.author__details {
+  margin-top: var(--spacing-150);
+}
+
 .author__status {
   display: flex;
   flex-direction: column;
@@ -888,7 +945,19 @@ watch(
 }
 
 /* Heading 4 caption, as on the Reference tab. */
+/* Keep "Share summary" top right: the caption wraps beside it instead of pushing it below. */
+.author__table :deep(.cdx-table__header) {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.author__table :deep(.cdx-table__header__content) {
+  flex-shrink: 0;
+}
+
 .author__table :deep(.cdx-table__header__caption) {
+  flex: 1;
+  min-width: 0;
   font-family: var(--font-family-base);
   font-size: var(--font-size-large);
   font-weight: var(--font-weight-bold);
@@ -924,6 +993,10 @@ watch(
 .author__count:hover {
   color: var(--color-progressive--hover);
   text-decoration: underline;
+}
+
+.author__tip {
+  display: inline-block;
 }
 
 .author__subtle {

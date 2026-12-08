@@ -106,7 +106,8 @@ watch(open, () => (status.value = null))
       </CdxRadio>
     </CdxField>
 
-    <div v-if="size === 'detailed'" class="share-summary__option">
+    <!-- A publisher's or author's badge always names them. -->
+    <div v-if="size === 'detailed' && !summary.name" class="share-summary__option">
       <CdxToggleSwitch v-model="showSource">Include source link</CdxToggleSwitch>
     </div>
 

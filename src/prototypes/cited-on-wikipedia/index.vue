@@ -48,6 +48,7 @@ import { loadCachedCheck, saveCachedCheck } from './resultsCache'
 import LanguageFilter, { type LanguageOption } from './LanguageFilter.vue'
 import ShareSummaryDialog from './ShareSummaryDialog.vue'
 import SummaryBadge from './SummaryBadge.vue'
+import PendingCell from './PendingCell.vue'
 import type { CitationSummary } from './summary'
 import AuthorResults from './AuthorResults.vue'
 import PublisherResults from './PublisherResults.vue'
@@ -891,14 +892,14 @@ const statusText = computed(() => {
             </template>
 
             <template #item-views="{ row }">
-              <span v-if="row.views === undefined" class="cited__pending">Loading…</span>
+              <PendingCell v-if="row.views === undefined" label="Loading views" />
               <span v-else-if="!row.representsGroup && row.row.viewsFailed" class="cited__pending">Couldn't load</span>
               <span v-else-if="row.views === null" class="cited__pending">—</span>
               <template v-else>{{ row.views.toLocaleString('en') }}</template>
             </template>
 
             <template #item-citedOn="{ row }">
-              <span v-if="row.citedOn === undefined" class="cited__pending">Loading…</span>
+              <PendingCell v-if="row.citedOn === undefined" label="Loading when it was cited" />
               <span v-else-if="!row.representsGroup && row.row.citedByFailed" class="cited__pending">
                 Couldn't load
               </span>

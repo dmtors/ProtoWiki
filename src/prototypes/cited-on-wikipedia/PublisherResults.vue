@@ -5,18 +5,32 @@
  * submitted — on the largest Wikipedias, then the rest on request.
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { CdxButton, CdxIcon, CdxInfoChip, CdxMessage, CdxProgressBar, CdxTable } from '@wikimedia/codex'
+import { CdxButton, CdxIcon, CdxInfoChip, CdxMessage, CdxProgressBar, CdxTable, CdxTooltip as vTooltip } from '@wikimedia/codex'
 import { TableRowIdentifier } from '@wikimedia/codex'
 import type { TableColumn, TableSort } from '@wikimedia/codex'
 import { cdxIconArticle, cdxIconChart, cdxIconCollapse, cdxIconExpand, cdxIconLanguage } from '@wikimedia/codex-icons'
 
-import { fetchWikipedias, isRateLimited, MAJOR_LANGS, MAX_RESULTS, parseSourceInput, type Wiki, setBackground } from './citations'
-import { ARTICLES_PER_WIKI, fetchViews, findPublisherCitations, VIEW_DAYS, type PublisherRow } from './publisher'
+import {
+  fetchAnnualViews,
+  fetchCitedByAll,
+  fetchWikipedias,
+  isRateLimited,
+  MAJOR_LANGS,
+  MAX_RESULTS,
+  parseSourceInput,
+  setBackground,
+  type Wiki,
+} from './citations'
+import { detailsProgress, enrichRows } from './enrich'
+import { ARTICLES_PER_WIKI, findPublisherCitations, type PublisherRow } from './publisher'
+import type { CitationSummary } from './summary'
+import ShareSummaryDialog from './ShareSummaryDialog.vue'
 import { loadCachedResult, saveCachedResult } from './resultsCache'
 import { publisherDomain, sourceMetadata } from './sources'
 import { useFlags, type FlagReason } from './flags'
 import FlagDialog from './FlagDialog.vue'
 import RowActions from './RowActions.vue'
+import PendingCell from './PendingCell.vue'
 
 const props = defineProps<{
   /** The submitted source URL. */
@@ -121,8 +135,8 @@ onBeforeUnmount(() => {
   clearInterval(rateLimitTimer)
 })
 
-// v2: rows are kept per wiki, so each language gets a fair share of the table.
-const cacheKey = () => `publisher:v2:${domain.value}`
+// v3: annual views and the latest citation's date, instead of 60-day views.
+const cacheKey = () => `publisher:v3:${domain.value}`
 
 async function run(source: string, options: { refresh?: boolean } = {}) {
   checkedFor = source
@@ -216,12 +230,12 @@ async function search(wikis: Wiki[], signal: AbortSignal) {
       },
     )
     if (signal.aborted) return
-    // Results are complete; views still loading fill in their cells without holding the table back.
+    // Results are complete; views and dates fill in their cells without holding the table back.
     phase.value = 'done'
-    await loadMissingViews(signal)
+    await loadDetails(signal)
     if (signal.aborted) return
     // Only complete, error-free searches are kept — a partial one would stick for a day.
-    if (!wikisFailed.value) {
+    if (!wikisFailed.value && rows.value.every((row) => !row.viewsFailed && !row.citedByFailed)) {
       const shown = new Set(rows.value.map((row) => row.key))
       saveCachedResult<CachedPublisher>(cacheKey(), {
         publisherName: publisherName.value,
@@ -236,21 +250,30 @@ async function search(wikis: Wiki[], signal: AbortSignal) {
   }
 }
 
-/** Views for rows that didn't get them with the search, a request per ~10 articles. */
-async function loadMissingViews(signal: AbortSignal) {
-  const byHost = new Map<string, PublisherRow[]>()
-  for (const row of rows.value) {
-    if (row.views !== undefined) continue
-    byHost.set(row.host, [...(byHost.get(row.host) ?? []), row])
+/** Annual views and the latest citation's date for the rows shown — most-linked articles first. */
+const loadingDetails = ref(false)
+async function loadDetails(signal: AbortSignal) {
+  loadingDetails.value = true
+  try {
+    await enrichRows(
+      [...rows.value].sort((a, b) => b.links.length - a.links.length),
+      {
+        views: (row, s) => fetchAnnualViews(row, s),
+        citedBy: (row, s) => fetchCitedByAll(row.host, row.title, row.links, s),
+      },
+      signal,
+    )
+  } finally {
+    if (!signal.aborted) loadingDetails.value = false
   }
-  await Promise.all(
-    [...byHost].map(async ([host, hostRows]) => {
-      const views = await fetchViews(host, hostRows.map((row) => row.title), signal).catch(() => null)
-      if (signal.aborted) return
-      for (const row of hostRows) row.views = views?.get(row.title) ?? null
-    }),
-  )
 }
+const detailsText = computed(() => detailsProgress(rows.value, 'articles'))
+/** While Wikipedia holds requests back, say so — otherwise the counts seem stuck. */
+const detailsStatus = computed(() =>
+  rateLimited.value
+    ? `${detailsText.value.replace(/…$/, '')}. Wikipedia is limiting how fast this page can load, so this is slower for a moment…`
+    : detailsText.value,
+)
 
 /** Search again just the wikis that failed; their results add to what's on screen. */
 async function retryFailed() {
@@ -285,6 +308,8 @@ const timeFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'lo
 const roughNumber = new Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 2 })
 const plural = (count: number, noun: string) => `${noun}${count === 1 ? '' : 's'}`
 
+const totalViews = computed(() => rows.value.reduce((sum, row) => sum + (row.views ?? 0), 0))
+
 const stats = computed(() => {
   const list = [
     {
@@ -298,14 +323,15 @@ const stats = computed(() => {
       label: `${languagesCiting.value} ${plural(languagesCiting.value, 'language')}`,
     },
   ]
-  const views = rows.value.reduce((sum, row) => sum + (row.views ?? 0), 0)
-  if (views) {
-    list.push({ key: 'views', icon: cdxIconChart, label: `${roughNumber.format(views)} views in ${VIEW_DAYS} days (shown articles)` })
+  if (totalViews.value) {
+    list.push({ key: 'views', icon: cdxIconChart, label: `${roughNumber.format(totalViews.value)} annual views (shown articles)` })
   }
   return list
 })
 
 // ---------- table ----------
+
+const UNKNOWN_HINT = "Couldn't find the edit that added the links: they may be built by a template."
 
 const { flags, flag, unflag } = useFlags()
 const flagId = (row: PublisherRow) => `publisher:${domain.value}:${row.key}`
@@ -314,7 +340,8 @@ const columns: TableColumn[] = [
   { id: 'article', label: 'Article', allowSort: true },
   { id: 'language', label: 'Language', allowSort: true, width: '8rem' },
   { id: 'references', label: 'References', textAlign: 'number', allowSort: true, width: '8rem' },
-  { id: 'views', label: `${VIEW_DAYS}-day views`, textAlign: 'number', allowSort: true, width: '9rem' },
+  { id: 'views', label: 'Annual views', textAlign: 'number', allowSort: true, width: '8rem' },
+  { id: 'citedOn', label: 'Last cited', allowSort: true, width: '8.5rem' },
   { id: 'actions', label: '', width: '3rem' },
 ]
 
@@ -340,6 +367,7 @@ const tableData = computed(() => {
     language: row.language,
     references: row.links.length,
     views: row.views,
+    citedOn: row.citedBy,
     row,
     flag: flags.value[flagId(row)] ?? null,
   }))
@@ -347,7 +375,11 @@ const tableData = computed(() => {
   if (column && order && order !== 'none') {
     const direction = order === 'asc' ? 1 : -1
     const value = (item: (typeof data)[number]) =>
-      column === 'views' ? (item.views ?? null) : (item as Record<string, unknown>)[column]
+      column === 'views'
+        ? (item.views ?? null)
+        : column === 'citedOn'
+          ? (item.citedOn ? Date.parse(item.citedOn.timestamp) : null)
+          : (item as Record<string, unknown>)[column]
     data.sort((a, b) => {
       const x = value(a) as string | number | null
       const y = value(b) as string | number | null
@@ -363,6 +395,33 @@ const articleHref = (row: PublisherRow) => `https://${row.host}/wiki/${encodeURI
 const shortUrl = (url: string) => url.replace(/^[a-z]+:\/\/(www\.)?/i, '')
 
 const flaggedCount = computed(() => tableData.value.filter((item) => item.flag).length)
+
+/** "2025-05-30" — year first, so it reads in sort order. UTC, as page histories are. */
+const citedOnDate = (iso: string) => new Date(iso).toISOString().slice(0, 10)
+const diffHref = (host: string, revid: number) => `https://${host}/w/index.php?diff=${revid}`
+function userHref(host: string, user: string): string {
+  // IP editors have no user page — link their contributions instead.
+  const isIp = /^[\d.]+$|:/.test(user)
+  const page = isIp ? `Special:Contributions/${user}` : `User:${user}`
+  return `https://${host}/wiki/${encodeURIComponent(page.replace(/ /g, '_'))}`
+}
+
+// ---------- share ----------
+
+const shareOpen = ref(false)
+/** What the Share summary badge reports — the same numbers as the stats above the table. */
+const summary = computed<CitationSummary | null>(() =>
+  rows.value.length && domain.value
+    ? {
+        kind: 'publisher',
+        source: `https://${domain.value}`,
+        name: displayName.value,
+        citations: estimatedTotal.value,
+        languages: languagesCiting.value,
+        visits: totalViews.value || null,
+      }
+    : null,
+)
 
 // ---------- flagging ----------
 
@@ -442,6 +501,12 @@ watch(
         </li>
       </ul>
 
+      <!-- Views and dates arrive after the search: a moving bar, so it never looks frozen. -->
+      <div v-if="loadingDetails && detailsText" class="publisher__status publisher__details" role="status">
+        <CdxProgressBar inline :aria-label="detailsStatus" />
+        <small>{{ detailsStatus }}</small>
+      </div>
+
       <CdxTable
         class="publisher__table"
         :caption="`Wikipedia articles citing ${displayName}`"
@@ -450,6 +515,12 @@ watch(
         :sort="sort"
         @update:sort="onSort"
       >
+        <template #header>
+          <CdxButton action="progressive" weight="primary" :disabled="busy" @click="shareOpen = true">
+            Share summary
+          </CdxButton>
+        </template>
+
         <template #item-article="{ row }">
           <div class="publisher__article">
             <CdxButton
@@ -472,9 +543,29 @@ watch(
         </template>
 
         <template #item-views="{ row }">
-          <span v-if="row.views === undefined" class="publisher__pending">Loading…</span>
+          <PendingCell v-if="row.views === undefined" label="Loading views" />
+          <span v-else-if="row.row.viewsFailed" class="publisher__pending">Couldn't load</span>
           <span v-else-if="row.views === null" class="publisher__pending">—</span>
           <template v-else>{{ row.views.toLocaleString('en') }}</template>
+        </template>
+
+        <template #item-citedOn="{ row }">
+          <PendingCell v-if="row.citedOn === undefined" label="Loading when it was cited" />
+          <span v-else-if="row.row.citedByFailed" class="publisher__pending">Couldn't load</span>
+          <!-- Tooltips live in a wrapper of their own: Codex adds the tooltip beside the element. -->
+          <span v-else-if="row.citedOn === null" class="publisher__tip">
+            <span v-tooltip="UNKNOWN_HINT" class="publisher__pending">Unknown</span>
+          </span>
+          <!-- "2025-05-30 by Alice": the date links to the edit, the name to the editor. -->
+          <span v-else>
+            <a :href="diffHref(row.row.host, row.citedOn.revid)" target="_blank" rel="noopener">{{
+              citedOnDate(row.citedOn.timestamp)
+            }}</a>
+            <span class="publisher__pending">
+              by
+              <a :href="userHref(row.row.host, row.citedOn.user)" target="_blank" rel="noopener">{{ row.citedOn.user }}</a>
+            </span>
+          </span>
         </template>
 
         <template #item-actions="{ row }">
@@ -491,7 +582,8 @@ watch(
         <small>
           {{ rows.length }} of the most-linked articles that cite {{ domain }}{{ searchedAll ? '' : `, from the ${MAJOR_LANGS.length} largest Wikipedias` }}.
           Each language's share of the table follows how many of its articles cite {{ domain }} (at most
-          {{ ARTICLES_PER_WIKI }} per language). Citing-article totals are estimates from Wikipedia search.
+          {{ ARTICLES_PER_WIKI }} per language). Citing-article totals are estimates from Wikipedia search. “Last cited” is the edit that added the
+          newest of the article's links to {{ domain }}.
           <template v-if="flaggedCount">
             You flagged {{ flaggedCount }} {{ plural(flaggedCount, 'row') }}; flags are saved in this browser only.
           </template>
@@ -514,6 +606,8 @@ watch(
       <CdxButton weight="quiet" action="progressive" size="small" @click="retryFailed">Try them again</CdxButton>
     </CdxMessage>
 
+    <ShareSummaryDialog v-if="summary" v-model:open="shareOpen" :summary="summary" />
+
     <FlagDialog
       v-model:open="flagOpen"
       :subject="flagSubject"
@@ -524,6 +618,25 @@ watch(
 </template>
 
 <style scoped>
+/* Keep "Share summary" top right: the caption wraps beside it instead of pushing it below. */
+.publisher__table :deep(.cdx-table__header) {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.publisher__table :deep(.cdx-table__header__caption) {
+  flex: 1;
+  min-width: 0;
+}
+
+.publisher__table :deep(.cdx-table__header__content) {
+  flex-shrink: 0;
+}
+
+.publisher__tip {
+  display: inline-block;
+}
+
 .publisher__header {
   margin-top: var(--spacing-150);
 }
@@ -552,6 +665,10 @@ watch(
 .publisher__domain {
   margin: var(--spacing-25) 0 0;
   color: var(--color-subtle);
+}
+
+.publisher__status.publisher__details {
+  margin-top: var(--spacing-150);
 }
 
 .publisher__status {

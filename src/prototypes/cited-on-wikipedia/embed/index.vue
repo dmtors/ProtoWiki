@@ -14,7 +14,7 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import SummaryBadge from '../SummaryBadge.vue'
-import { summaryFromQuery } from '../summary'
+import { checkerQuery, summaryFromQuery } from '../summary'
 
 const route = useRoute()
 const router = useRouter()
@@ -23,7 +23,7 @@ const parsed = computed(() => summaryFromQuery(route.query))
 /** Links back to the full check for this source. */
 const checkerHref = computed(() => {
   if (!parsed.value.summary.source) return undefined
-  const { href } = router.resolve({ path: '/cited-on-wikipedia', query: { url: parsed.value.summary.source } })
+  const { href } = router.resolve({ path: '/cited-on-wikipedia', query: checkerQuery(parsed.value.summary) })
   return new URL(href, window.location.origin).href
 })
 </script>

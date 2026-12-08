@@ -29,7 +29,10 @@ const props = withDefaults(
 const count = computed(() => (props.showCount ? compactCount(props.summary) : ''))
 const stats = computed(() => summaryStats(props.summary))
 
-const sourceShown = computed(() => props.size === 'detailed' && props.showSource && !!props.summary.source)
+/** A publisher's or author's badge always names them — it means nothing without. */
+const sourceShown = computed(
+  () => props.size === 'detailed' && (props.showSource || !!props.summary.name) && !!props.summary.source,
+)
 
 /** The URL split after each "/" (slashes kept), for wrap points. */
 const sourceParts = computed(() => props.summary.source.split(/(?<=\/)/))
@@ -82,7 +85,8 @@ const titleLink = computed(() => !!props.href && sourceShown.value)
           data-paint="text"
         >
           <!-- <wbr> after each "/" so long URLs wrap at path boundaries. -->
-          <template v-for="(part, i) in sourceParts" :key="i">{{ part }}<wbr /></template>
+          <template v-if="summary.name">{{ summary.name }}</template>
+          <template v-for="(part, i) in sourceParts" v-else :key="i">{{ part }}<wbr /></template>
         </a>
       </div>
       <ul class="summary-badge__stats">

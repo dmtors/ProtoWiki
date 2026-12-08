@@ -7,11 +7,11 @@
  *    estimates how many articles cite the domain, and the top hits are the
  *    articles most readers reach.
  * 2. `prop=extlinks` on those hits confirms each one really links to the
- *    domain, and counts how many of its links do; `prop=pageviews` adds recent
- *    views for some. Both ride on the search request, so most wikis cost one;
- *    the remaining views load afterwards (`fetchViews`).
+ *    domain, and counts how many of its links do. It rides on the search
+ *    request, so most wikis cost one.
+ * Annual views and when the latest link was added load afterwards, row by row.
  */
-import { actionApi, runPool, type Wiki } from './citations'
+import { actionApi, runPool, type CitedByInfo, type Wiki } from './citations'
 
 export interface PublisherRow {
   key: string
@@ -21,12 +21,13 @@ export interface PublisherRow {
   title: string
   /** This article's links to the publisher's domain (and its subdomains). */
   links: string[]
-  /** Views over the last `VIEW_DAYS` days; `undefined` while loading, `null` when unavailable. */
+  /** Views over the last 12 months; `undefined` while loading, `null` when unavailable. */
   views?: number | null
+  /** The edit adding the latest of `links`; `undefined` while loading, `null` when unknown. */
+  citedBy?: CitedByInfo | null
+  viewsFailed?: boolean
+  citedByFailed?: boolean
 }
-
-/** Days of views the Action API reports per article (its maximum). */
-export const VIEW_DAYS = 60
 
 /** Articles checked per wiki — the most-linked ones. */
 export const ARTICLES_PER_WIKI = 50
@@ -37,45 +38,16 @@ export const ARTICLES_PER_WIKI = 50
  */
 const SEARCH_CONCURRENCY = 3
 
-/** Sum of daily views; days without data count as none. */
-const sumViews = (days: Record<string, number | null>) =>
-  Object.values(days).reduce<number>((sum, v) => sum + (typeof v === 'number' ? v : 0), 0)
-
-/**
- * Views over the last `VIEW_DAYS` days for up to 50 articles on one wiki —
- * for the rows whose views didn't come with the search. Several requests:
- * the API answers ~10 articles at a time.
- */
-export async function fetchViews(host: string, titles: string[], signal: AbortSignal): Promise<Map<string, number | null>> {
-  const views = new Map<string, number | null>()
-  let cont: Record<string, string> = {}
-  for (let page = 0; page < 10; page++) {
-    const data = await actionApi(
-      host,
-      { action: 'query', prop: 'pageviews', pvipdays: String(VIEW_DAYS), titles: titles.join('|'), ...cont },
-      signal,
-    )
-    for (const result of (data.query?.pages ?? []) as { title: string; pageviews?: Record<string, number | null> }[]) {
-      if (result.pageviews) views.set(result.title, sumViews(result.pageviews))
-    }
-    if (!data.continue) break
-    cont = data.continue
-  }
-  for (const title of titles) if (!views.has(title)) views.set(title, null)
-  return views
-}
-
-type PageLinks = { title: string; index?: number; extlinks?: { url: string }[]; pageviews?: Record<string, number | null> }
+type PageLinks = { title: string; index?: number; extlinks?: { url: string }[] }
 
 /**
  * One request per wiki: the search hits (`generator=search`, most-linked
- * first), the estimated hit count, each hit's links to `*.domain` and its
- * daily views for the last 60 days. Only an article with hundreds of links to
- * the domain pages on (its remaining links).
+ * first), the estimated hit count and each hit's links to `*.domain`. Only an
+ * article with hundreds of links to the domain pages on (its remaining links).
  */
 async function searchWiki(wiki: Wiki, domain: string, signal: AbortSignal) {
   const { lang, host, name } = wiki
-  const byTitle = new Map<string, { index: number; links: string[]; views?: number | null }>()
+  const byTitle = new Map<string, { index: number; links: string[] }>()
   let total = 0
   let cont: Record<string, string> = {}
   for (let page = 0; page < 5; page++) {
@@ -90,25 +62,21 @@ async function searchWiki(wiki: Wiki, domain: string, signal: AbortSignal) {
         gsrsort: 'incoming_links_desc',
         gsrprop: '',
         gsrinfo: 'totalhits',
-        prop: 'extlinks|pageviews',
+        prop: 'extlinks',
         elquery: `*.${domain}`,
         ellimit: 'max',
-        pvipdays: String(VIEW_DAYS),
         ...cont,
       },
       signal,
     )
     total = data.query?.searchinfo?.totalhits ?? total
     for (const result of (data.query?.pages ?? []) as PageLinks[]) {
-      const entry = byTitle.get(result.title) ?? { index: result.index ?? byTitle.size, links: [], views: undefined }
+      const entry = byTitle.get(result.title) ?? { index: result.index ?? byTitle.size, links: [] }
       for (const { url } of result.extlinks ?? []) if (!entry.links.includes(url)) entry.links.push(url)
-      if (result.pageviews) entry.views = sumViews(result.pageviews)
       byTitle.set(result.title, entry)
     }
     // Follow only link continuations (an article with hundreds of links to the
-    // domain). Views arrive ~10 articles per request, so the rest load after
-    // the search (`fetchViews`) instead of holding every wiki's results back.
-    // Passed back whole, the API keeps the same hits until their links are done.
+    // domain). Passed back whole, the API keeps the same hits until their links are done.
     const next = (data.continue ?? {}) as Record<string, string>
     if (!next.elcontinue) break
     cont = next
@@ -118,7 +86,7 @@ async function searchWiki(wiki: Wiki, domain: string, signal: AbortSignal) {
   const rows: PublisherRow[] = [...byTitle]
     .filter(([, entry]) => entry.links.length)
     .sort(([, a], [, b]) => a.index - b.index)
-    .map(([title, entry]) => ({ key: `${lang}:${title}`, lang, language: name, host, title, links: entry.links, views: entry.views }))
+    .map(([title, entry]) => ({ key: `${lang}:${title}`, lang, language: name, host, title, links: entry.links }))
   return { rows, total: total || rows.length }
 }
 

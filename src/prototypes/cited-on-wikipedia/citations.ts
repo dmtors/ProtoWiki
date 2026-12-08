@@ -660,8 +660,70 @@ function probeIndices(lo: number, hi: number, count: number): number[] {
  * not twenty. Then a k-ary search: each request fetches `BISECT_BATCH`
  * revisions' wikitext, so 500 revisions take ~4 requests instead of ~9.
  */
-export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Promise<CitedByInfo | null> {
-  const cites = citationMatcher(citation)
+export function fetchCitedBy(citation: Citation, signal: AbortSignal): Promise<CitedByInfo | null> {
+  return firstRevisionWith(citation.host, citation.title, citationMatcher(citation), signal)
+}
+
+/**
+ * The first revision having every one of `texts` that the current revision
+ * has — for a publisher's links, the edit adding the latest of them; for a
+ * reference with no link, its title. Texts a template builds (not literally in
+ * the wikitext) are left out; `null` when none is literally there.
+ */
+export async function fetchCitedByAll(
+  host: string,
+  title: string,
+  texts: string[],
+  signal: AbortSignal,
+): Promise<CitedByInfo | null> {
+  const data = await actionApi(
+    host,
+    { action: 'query', prop: 'revisions', titles: title, rvprop: 'content', rvslots: 'main' },
+    signal,
+  )
+  const current: unknown = data.query?.pages?.[0]?.revisions?.[0]?.slots?.main?.content
+  if (typeof current !== 'string') return null
+  const present = texts
+    .map(wikitextNeedles)
+    .map((needles) => needles.find((needle) => current.includes(needle)))
+    .filter((needle): needle is string => Boolean(needle))
+  if (!present.length) return null
+  return firstRevisionWith(host, title, (wikitext) => present.every((needle) => wikitext.includes(needle)), signal)
+}
+
+/**
+ * One page (500 revisions, newest first) of an article's history, shared by
+ * every lookup on that article — an article citing several of an author's
+ * works, or many links to one publisher, reads its history once.
+ */
+const historyPages = new Map<string, Promise<any>>()
+function historyPage(host: string, title: string, page: number, cont: Record<string, string>, signal: AbortSignal) {
+  const key = `${host}|${title}|${page}`
+  if (!historyPages.has(key)) {
+    const request = actionApi(
+      host,
+      { action: 'query', prop: 'revisions', titles: title, rvprop: 'ids|timestamp|user', rvlimit: 'max', ...cont },
+      signal,
+    ).catch((err) => {
+      historyPages.delete(key)
+      throw err
+    })
+    historyPages.set(key, request)
+  }
+  // The request started for a lookup that was then cancelled: start it again for this one.
+  return historyPages.get(key)!.catch((err): Promise<any> => {
+    if (!signal.aborted && err?.name === 'AbortError') return historyPage(host, title, page, cont, signal)
+    throw err
+  })
+}
+
+/** First revision of an article for which `cites` holds — assuming it held ever since. */
+async function firstRevisionWith(
+  host: string,
+  title: string,
+  cites: (wikitext: string) => boolean,
+  signal: AbortSignal,
+): Promise<CitedByInfo | null> {
   const newestFirst: CitedByInfo[] = []
   /** Whether the oldest revision read so far lacks the citation — the boundary is then inside what's read. */
   let foundStart = false
@@ -669,18 +731,7 @@ export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Pro
   let oldestHas = false
   let cont: Record<string, string> = {}
   for (let page = 0; page < 40; page++) {
-    const data = await actionApi(
-      citation.host,
-      {
-        action: 'query',
-        prop: 'revisions',
-        titles: citation.title,
-        rvprop: 'ids|timestamp|user',
-        rvlimit: 'max',
-        ...cont,
-      },
-      signal,
-    )
+    const data = await historyPage(host, title, page, cont, signal)
     const batch: CitedByInfo[] = data.query?.pages?.[0]?.revisions ?? []
     if (!batch.length) break
     newestFirst.push(...batch)
@@ -688,7 +739,7 @@ export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Pro
 
     // One content request per page: the page's oldest revision (and, first time, the newest).
     const probes = page === 0 ? [newestFirst[0].revid, oldest.revid] : [oldest.revid]
-    const results = await revisionsContaining(citation.host, [...new Set(probes)], cites, signal)
+    const results = await revisionsContaining(host, [...new Set(probes)], cites, signal)
     if (page === 0 && results.get(newestFirst[0].revid) !== true) return null // Not (literally) in the current article.
     oldestHas = results.get(oldest.revid) === true
     if (results.get(oldest.revid) === false) {
@@ -710,7 +761,7 @@ export async function fetchCitedBy(citation: Citation, signal: AbortSignal): Pro
   while (hi - lo > 1) {
     const probes = probeIndices(lo, hi - 1, BISECT_BATCH)
     const results = await revisionsContaining(
-      citation.host,
+      host,
       probes.map((i) => revisions[i].revid),
       cites,
       signal,
